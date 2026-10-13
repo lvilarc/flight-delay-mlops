@@ -1,0 +1,18 @@
+[project]
+name = "flight-delay-mlops"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [          # needed by all the shared code
+    "pandas>=2.2",
+]
+
+[dependency-groups]       # extra sets, installed only when asked for
+train    = []
+serve    = []
+monitor  = []
+notebook = [
+    "ipykernel",
+    "matplotlib>=3.11.2",
+    "seaborn>=0.13.2",
+]
+dev      = []
