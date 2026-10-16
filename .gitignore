@@ -1,2 +1,22 @@
 # Raw data (large, not versioned)
 data/
+.vscode/
+
+# Python cache & build
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+.venv/
+env/
+venv/
+
+# Testing & Linting
+.pytest_cache/
+.ruff_cache/
+
+# OS metadata
+.DS_Store
