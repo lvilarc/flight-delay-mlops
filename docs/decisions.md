@@ -14,3 +14,13 @@
   - Forbidden: post-departure, post-arrival or label-derived columns. A test must enforce it.
 - **Status:** A starting point, open to discussion with the rest of the team. It can change as we learn more from experiments; any change is recorded here.
 - **Owner:** Lucas
+
+## D-003: Web framework for model serving (2026-10-14)
+- **Context:** The project requires a containerized REST API with a `POST /classify` endpoint serving batch BTS records[cite: 15], strict input validation, clear error responses for malformed payloads, and high throughput.
+- **Decision:** Use **FastAPI** (with Uvicorn and Pydantic) instead of Flask[cite: 15, 18].
+- **Why (FastAPI vs. Flask):**
+  - **Automatic validation:** Pydantic validates incoming schemas and types natively, satisfying the requirement for structured error responses on malformed input[cite: 16] without writing dozens of manual `try/except` checks in Flask.
+  - **Built-in documentation:** Interactive Swagger UI (`/docs`) is generated automatically, streamlining testing and milestone demonstrations without third-party plugins.
+  - **Throughput & Async:** Native ASGI execution via Uvicorn[cite: 18] handles concurrent batch requests more efficiently than Flask's default synchronous WSGI model.
+- **Trade-off:** Requires learning Pydantic type models and maintaining schema definitions aligned with `configs/allowed_columns.yaml`, moving away from the simpler Flask codebase used in tutorials L02 and L03[cite: 1, 10].
+- **Owner:** João (Area C)
