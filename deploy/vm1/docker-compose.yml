@@ -1,0 +1,50 @@
+# VM1 (production): MLflow tracking server + model registry, backed by Postgres.
+# Same setup as docker-compose.dev.yml, plus automatic restarts.
+#
+# On VM1, from the repo root:
+#   cp .env.example deploy/vm1/.env       (once; set a real POSTGRES_PASSWORD)
+#   docker compose -f deploy/vm1/docker-compose.yml up -d --build
+#   -> clients use MLFLOW_TRACKING_URI=http://<vm1-address>:5000
+
+services:
+  postgres:                        # backend store: experiments, runs, params, metrics, registry
+    image: postgres:16.15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mlflow:                          # tracking server + UI; also serves the artifacts to clients
+    build:
+      context: ../../docker
+      dockerfile: mlflow.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Background job workers (~160 MB each) are for GenAI features; tracking and registry don't use them
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+    command: >
+      mlflow server
+      --backend-store-uri postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      --artifacts-destination /mlartifacts
+      --host 0.0.0.0
+      --port 5000
+      --workers 1
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlartifacts:/mlartifacts   # artifact store: models, configs, plots
+
+volumes:
+  pgdata:
+  mlartifacts:
