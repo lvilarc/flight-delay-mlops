@@ -18,5 +18,8 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
+# Secrets (copy .env.example to .env)
+.env
+
 # OS metadata
 .DS_Store

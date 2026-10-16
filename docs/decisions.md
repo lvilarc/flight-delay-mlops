@@ -46,3 +46,28 @@
 - **Why:** Keeps the schema explicit and readable while guaranteeing it matches the yaml. Switching models needs no API change.
 - **Alternatives rejected:** Generating the schema from the yaml at runtime (harder to read, loses field docs); a feature store (too heavy for this project).
 - **Owner:** Lucas
+
+## D-006: MLflow logging and registry convention (2026-10-16)
+- **Context:** Every training run, local or from CI, must be logged the same way so runs can be compared and every model traced back to its code, data and config.
+- **Decision:**
+  - **Server:** clients read `MLFLOW_TRACKING_URI` (dev: `http://localhost:5000`, prod: VM1). Never hardcoded.
+  - **Experiment:** `flight-delay`. **Run name:** `<model>-<YYYYMMDD-HHMM>` (e.g. `lgbm-20261020-1430`).
+  - **Params:** model hyperparameters, `features` (the subset used), `train_start`, `train_end`, `val_start`, `val_end`.
+  - **Metrics (validation set):** `macro_f1` (main metric), plus `precision_<class>`, `recall_<class>` and `f1_<class>` for `on_time`, `moderate_delay`, `severe_delay`. `accuracy` is logged for reference only.
+  - **Artifacts:** the model with its signature and an input example, the training config, the confusion matrix.
+  - **Tags:** `git_commit`, `git_branch`, `author`, `data_version`.
+  - **Registry:** model `flight-delay`. Alias `champion` is the version the API serves; `challenger` is a candidate under evaluation. Promotion means moving the `champion` alias.
+- **Why:** Macro-F1 because the classes are imbalanced (79% / 14% / 7%), so accuracy hides poor delay detection. Aliases instead of stages because MLflow is moving away from stages, and the promotion history stays visible in the registry.
+- **Status:** Open to discussion with the team; changes are recorded here.
+- **Owner:** Lucas
+
+## D-007: MLflow server setup (2026-10-16)
+- **Context:** VM1 hosts the MLflow tracking server and model registry. We want the same setup on our laptops (dev) and on the VM (prod).
+- **Decision:** MLflow server in Docker (`docker/mlflow.Dockerfile`, official image + Postgres driver), with Postgres as the backend store and a Docker volume as the artifact store. `docker-compose.dev.yml` and `deploy/vm1/docker-compose.yml` are the same, except that VM1 restarts the services automatically.
+- **Why:**
+  - Docker gives the same setup in dev and prod: if it works on a laptop, it works on VM1.
+  - Postgres handles concurrent writes (teammates and CI logging at the same time) and is the usual production choice.
+  - Versions are pinned (MLflow 3.16.1, Postgres 16.15) so every machine runs the same server.
+  - Background job workers are turned off (`MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false`): they serve GenAI features we don't use, and cut the server's memory from about 1.2 GB to about 400 MB.
+- **Trade-off:** Postgres is one more container and a password to manage (in `.env`, never committed). SQLite would be simpler but is less suited to concurrent writes.
+- **Owner:** Lucas
