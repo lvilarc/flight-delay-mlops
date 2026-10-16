@@ -7,7 +7,7 @@
 
 ## D-002: Feature selection (2026-10-13)
 - **Context:** Only information known before the scheduled departure may be used, and the evaluation endpoint sends raw BTS columns.
-- **Decision:** `configs/allowed_columns.yaml` is the single source of truth: every CSV column is listed once as a feature, available-not-used or forbidden.
+- **Decision:** `configs/allowed_columns.yaml` is the single source of truth: every CSV column is listed once as an allowed feature, available-not-used or forbidden.
 - **Why (EDA in `notebooks/01_eda_overview.ipynb`, 2022-2023):**
   - Features: scheduled departure/arrival time (strongest signal, via the hour); airline (severe delays 4-14% across airlines); origin/destination airport (4-11%); states (kept as a fallback for unseen airports); month and day of week (seasonality); day of month (kept, with a risk of learning one-off events); scheduled duration and distance (weak alone, kept for combinations).
   - Not used: redundant columns, identifiers, high-cardinality columns, and `YEAR` (evaluation is on future years).
@@ -36,3 +36,13 @@
   - **Data Integrity:** Eliminates train-serve inconsistencies and prevents contradictory calendar inputs.
 - **Trade-off:** Minimal parsing overhead for `FL_DATE` on incoming payloads, negligible compared to model inference latency.
 - **Owner:** João (Area C)
+
+## D-005: Link between the column contract and the API schema (2026-10-16)
+- **Context:** The API schema (`src/api/schemas.py`) and `configs/allowed_columns.yaml` are separate files and could drift apart (training-serving skew).
+- **Decision:**
+  - `allowed_features` in the yaml is the menu of features a model may use; each model picks a subset in its training config.
+  - The API accepts all allowed features plus `FL_DATE`, and ignores any other column.
+  - `tests/test_schema_contract.py` fails CI if the schema differs from the allowed features, or contains forbidden columns or the label.
+- **Why:** Keeps the schema explicit and readable while guaranteeing it matches the yaml. Switching models needs no API change.
+- **Alternatives rejected:** Generating the schema from the yaml at runtime (harder to read, loses field docs); a feature store (too heavy for this project).
+- **Owner:** Lucas
