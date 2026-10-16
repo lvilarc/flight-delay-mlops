@@ -24,3 +24,15 @@
   - **Throughput & Async:** Native ASGI execution via Uvicorn[cite: 18] handles concurrent batch requests more efficiently than Flask's default synchronous WSGI model.
 - **Trade-off:** Requires learning Pydantic type models and maintaining schema definitions aligned with `configs/allowed_columns.yaml`, moving away from the simpler Flask codebase used in tutorials L02 and L03[cite: 1, 10].
 - **Owner:** João (Area C)
+
+## D-004: Calendar feature derivation and consistency in serving API (2026-10-16)
+- **Context:** The model uses `MONTH`, `DAY_OF_WEEK`, and `DAY_OF_MONTH` for seasonality. While raw BTS CSVs contain these as individual columns, centralized evaluation payloads or API clients may send only `FL_DATE` or could pass contradictory calendar values.
+- **Decision:** In the API schema (`FlightInstance`), keep `MONTH`, `DAY_OF_WEEK`, and `DAY_OF_MONTH` as optional fields, but enforce `FL_DATE` as the single source of truth:
+  - If calendar features are omitted from the request payload, they are automatically computed from `FL_DATE` (using the BTS `DAY_OF_WEEK` convention: 1 = Monday ... 7 = Sunday).
+  - If contradictory values are passed, they are aligned with `FL_DATE`.
+- **Why:**
+  - **API Robustness:** The endpoint accepts both full BTS records (from CSVs / evaluation client) and minimal payloads containing only `FL_DATE` without raising 422 errors or passing `None` values into the model.
+  - **OpenAPI Schema Transparency:** Preserves BTS field names in the interactive OpenAPI / Swagger UI (`/docs`) for compliance with centralized evaluation expectations.
+  - **Data Integrity:** Eliminates train-serve inconsistencies and prevents contradictory calendar inputs.
+- **Trade-off:** Minimal parsing overhead for `FL_DATE` on incoming payloads, negligible compared to model inference latency.
+- **Owner:** João (Area C)
