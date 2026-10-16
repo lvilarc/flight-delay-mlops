@@ -39,8 +39,8 @@ roles:
     - OP_UNIQUE_CARRIER            # operating airline
     - ORIGIN                       # origin airport
 
-# ---------------------------------------------- Features the model uses
-features:
+# ----- Features a model may use (each model picks a subset in its training config)
+allowed_features:
   numeric:
     - CRS_DEP_TIME                 # scheduled departure, hhmm local (derive hour/minute)
     - CRS_ARR_TIME                 # scheduled arrival, hhmm local (midnight is written 2400, not 0000)
