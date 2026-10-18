@@ -71,3 +71,25 @@
   - Background job workers are turned off (`MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false`): they serve GenAI features we don't use, and cut the server's memory from about 1.2 GB to about 400 MB.
 - **Trade-off:** Postgres is one more container and a password to manage (in `.env`, never committed). SQLite would be simpler but is less suited to concurrent writes.
 - **Owner:** Lucas
+
+## D-008: Dataset temporal splitting (2026-10-17)
+- **Context:** The dataset must be split into 3 sets: *Training* for learning patterns and optimizing model parameters, *Validation* for tuning of hyperparameters and detecting overfitting and *Testing* for a final unbiased performance evaluation.
+- **How and Why** The model is trained on the training set, evaluated on the validation set and tweaked according to the results on the validation set. Finaly, the model that performed the best on the validation test is picked, and the results are confirmed on the test set. Temporal splitting will be used to simulate what is done in the real cenario of production: the model is trained with the history of the past to make predictions of the future. If a standard random division was used, data leakage would be a problem as the model would very likely be learning with patterns of the "future" to predict the "past".
+- **Decision:** A 70/15/15 splitting was chosen, respectively, as it is a common split ratio of datasets in machine learning. Moreover, divison will be made taking into account dates/time (temporal splitting).
+- **References** 
+  - https://www.lightly.ai/blog/train-test-validation-split 
+  - https://developers.google.com/machine-learning/crash-course/overfitting/dividing-datasets
+  - https://datature.io/glossary/dataset-splitting
+  - https://www.researchgate.net/figure/Data-splitting-strategy-based-on-temporal-splitting-The-data-set-is-split-into-train_fig1_37839326
+- **Discussion with the team**: Decide if the splitting should be strictly 70/15/15 or by calendar periods as days could be cut in half (appearing in the same split)
+- **Owner:** Miguel
+
+## D-009: Stratification by target (2026-10-18)
+- **Context:** Stratified splitting preserves the class distribution in each subset, in our case: *Training*, *Validation* and *Testing*. By stratifying by the target, we can avoid potential issues where certain groups are overrepresented or underrepresented in the dataset splits.
+- **Why** By the analysis done the dataset, the data related to flight delays is unbalenced: 79.18% *on_time*, 13.89% *moderate_delay*, 6.93% *severe_delay*. If no stratification were made, there would be the possibility of test or validation split having very little examples of *severe_delay*, negatively affecting the model evaluation.
+- **Decision:** Stratification by target will be used 
+- **References** 
+  - https://datature.io/glossary/dataset-splitting
+  - https://medium.com/@hlfzeus/stratified-splitting-with-train-test-split-using-target-and-group-variables-part-1-f3dbe5ce84fd
+  - https://towardsdatascience.com/stratified-sampling-you-may-have-been-splitting-your-dataset-all-wrong-8cfdd0d32502
+- **Owner:** Miguel
