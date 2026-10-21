@@ -4,7 +4,10 @@
 # On VM1, from the repo root:
 #   cp .env.example deploy/vm1/.env       (once; set a real POSTGRES_PASSWORD)
 #   docker compose -f deploy/vm1/docker-compose.yml up -d --build
-#   -> clients use MLFLOW_TRACKING_URI=http://<vm1-address>:5000
+#   -> on VM1, clients use MLFLOW_TRACKING_URI=http://localhost:5000
+#
+# From a laptop, open an SSH tunnel and browse http://localhost:5000:
+#   ssh -N -L 5000:localhost:5000 <vm1-host>
 
 services:
   postgres:                        # backend store: experiments, runs, params, metrics, registry
@@ -41,7 +44,9 @@ services:
       --port 5000
       --workers 1
     ports:
-      - "5000:5000"
+      # Only on VM1's localhost: MLflow has no login, and Docker-published ports bypass the firewall.
+      # Reach the UI through an SSH tunnel (see the top of this file).
+      - "127.0.0.1:5000:5000"
     volumes:
       - mlartifacts:/mlartifacts   # artifact store: models, configs, plots
 
