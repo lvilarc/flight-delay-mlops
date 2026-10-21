@@ -1,0 +1,169 @@
+"""MLflow logging for training runs, following D-006 in docs/decisions.md.
+
+This is the only training module that imports mlflow, so the naming convention lives in one place.
+The server comes from MLFLOW_TRACKING_URI (dev: http://localhost:5000, prod: VM1), never from code.
+
+Usage from train.py:
+
+    name = cfg["model"]
+    with tracking.start_run(name, raw_dir):
+        tracking.log_params(name, cfg["models"][name], cfg["seed"], cfg["features"],
+                            strategy, train_period, val_period)
+        tracking.log_config(cfg)            # the config after overrides, not the file on disk
+        ...
+        tracking.log_metrics(metrics)
+        tracking.log_confusion_matrix(matrix)
+        tracking.log_model(pipeline, example, spec.skops_trusted_types)
+"""
+
+import getpass
+import hashlib
+import os
+import subprocess
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import mlflow
+import pandas as pd
+from mlflow import MlflowClient
+from mlflow.models import infer_signature
+from mlflow.sklearn import log_model as log_sklearn_model
+
+EXPERIMENT = "flight-delay"
+REGISTERED_MODEL = "flight-delay"
+CHALLENGER_ALIAS = "challenger"     # promotion to "champion" is a separate, deliberate step
+
+CLASSES = ["on_time", "moderate_delay", "severe_delay"]
+
+REQUIRED_METRICS = [
+    "macro_f1",
+    "accuracy",
+    *(f"{metric}_{cls}" for metric in ("precision", "recall", "f1") for cls in CLASSES),
+]
+
+
+def _git(*args: str) -> str | None:
+    """Run a git command and return its output, or None if git is missing or the command fails."""
+    try:
+        out = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _git_branch() -> str:
+    """Current branch name.
+
+    GitHub Actions checks out a detached HEAD, so there the branch comes from its env vars
+    (GITHUB_HEAD_REF on pull requests, GITHUB_REF_NAME otherwise).
+    """
+    return (os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME")
+            or _git("rev-parse", "--abbrev-ref", "HEAD") or "unknown")
+
+
+def _author() -> str:
+    """Who started the run: the GitHub user in CI, else the git user name, else the OS user."""
+    return os.getenv("GITHUB_ACTOR") or _git("config", "user.name") or getpass.getuser()
+
+
+def data_version(raw_dir: str | Path) -> str:
+    """Short hash of the raw file names and sizes: changes when a month is added or re-downloaded."""
+    files = sorted(Path(raw_dir).glob("ontime_*.csv"))
+    digest = hashlib.sha256()
+    for f in files:
+        digest.update(f"{f.name}:{f.stat().st_size}\n".encode())
+    return f"{len(files)}files-{digest.hexdigest()[:12]}"
+
+
+@contextmanager
+def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRun, None, None]:
+    """Open a run in the flight-delay experiment, named <model>-<YYYYMMDD-HHMM>, with the D-006 tags."""
+    if not os.getenv("MLFLOW_TRACKING_URI"):
+        # Without it mlflow silently writes to ./mlruns, and the run never reaches the server
+        raise RuntimeError("MLFLOW_TRACKING_URI is not set (dev: http://localhost:5000, see .env.example)")
+
+    mlflow.set_experiment(EXPERIMENT)
+    tags = {
+        "git_commit": _git("rev-parse", "HEAD") or "unknown",
+        "git_branch": _git_branch(),
+        "git_dirty": str(bool(_git("status", "--porcelain"))).lower(),  # uncommitted code changes
+        "author": _author(),
+        "data_version": data_version(raw_dir),
+    }
+    run_name = f"{model_name}-{datetime.now():%Y%m%d-%H%M}"
+    with mlflow.start_run(run_name=run_name, tags=tags) as run:
+        yield run
+
+
+def log_params(
+    model_name: str,
+    model_params: Mapping[str, Any],
+    seed: int,
+    features: Sequence[str],
+    split_strategy: str,
+    train_period: tuple[Any, Any],
+    val_period: tuple[Any, Any],
+) -> None:
+    """The chosen model and only its own hyperparameters, the seed, the features and each split's date range.
+
+    The blocks of models that were not trained are left out; the full config is attached by log_config.
+    """
+    mlflow.log_params({
+        "model": model_name,
+        **model_params,
+        "seed": seed,
+        "features": ",".join(features),
+        "split_strategy": split_strategy,
+        "train_start": str(train_period[0]), "train_end": str(train_period[1]),
+        "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+    })
+
+
+def log_config(config: Mapping[str, Any]) -> None:
+    """Attach the config the run actually used (configs/train.yaml after overrides) as train.yaml.
+
+    It is saved from memory, not copied from disk: with an override like models.lgbm.num_leaves=31
+    the file still says 63, and only the in-memory config matches the model. The saved train.yaml
+    can be passed back to train.py to rebuild the same model.
+    """
+    mlflow.log_dict(dict(config), "train.yaml")
+
+
+def log_metrics(metrics: Mapping[str, float]) -> None:
+    """Validation metrics. Fails if any D-006 metric is missing, so every run can be compared."""
+    missing = [m for m in REQUIRED_METRICS if m not in metrics]
+    if missing:
+        raise ValueError(f"Missing D-006 metrics: {missing}")
+    mlflow.log_metrics({name: float(value) for name, value in metrics.items()})
+
+
+def log_confusion_matrix(matrix: Sequence[Sequence[int]], labels: Sequence[str] = CLASSES) -> None:
+    """Rows are the true class, columns the predicted class."""
+    table = pd.DataFrame(matrix, index=[f"true_{c}" for c in labels], columns=[f"pred_{c}" for c in labels])
+    mlflow.log_text(table.to_csv(), "confusion_matrix.csv")
+
+
+def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[str] = ()) -> int:
+    """Log the fitted sklearn pipeline, register it and point the challenger alias at it.
+
+    MLflow saves sklearn models with skops, which only loads types on an allowlist (safer than pickle).
+    `trusted_types` are the extra types this model needs, from its ModelSpec (models/<name>.py).
+    Returns the registered model version.
+    """
+    signature = infer_signature(input_example, model.predict(input_example))
+    info = log_sklearn_model(
+        model,
+        name="model",
+        signature=signature,
+        input_example=input_example,
+        registered_model_name=REGISTERED_MODEL,
+        skops_trusted_types=list(trusted_types),
+    )
+    version = info.registered_model_version
+    if version is None:
+        raise RuntimeError(f"The model was logged but not registered as {REGISTERED_MODEL!r}")
+    MlflowClient().set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, str(version))
+    return int(version)

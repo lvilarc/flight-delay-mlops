@@ -18,6 +18,9 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
+# Local MLflow output (runs belong on the tracking server)
+mlruns/
+
 # Secrets (copy .env.example to .env)
 .env
 
