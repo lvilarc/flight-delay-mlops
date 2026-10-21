@@ -76,20 +76,32 @@
 - **Context:** The dataset must be split into 3 sets: *Training* for learning patterns and optimizing model parameters, *Validation* for tuning of hyperparameters and detecting overfitting and *Testing* for a final unbiased performance evaluation.
 - **How and Why** The model is trained on the training set, evaluated on the validation set and tweaked according to the results on the validation set. Finaly, the model that performed the best on the validation test is picked, and the results are confirmed on the test set. Temporal splitting will be used to simulate what is done in the real cenario of production: the model is trained with the history of the past to make predictions of the future. If a standard random division was used, data leakage would be a problem as the model would very likely be learning with patterns of the "future" to predict the "past".
 - **Decision:** A 70/15/15 splitting was chosen, respectively, as it is a common split ratio of datasets in machine learning. Moreover, divison will be made taking into account dates/time (temporal splitting).
-- **References** 
-  - https://www.lightly.ai/blog/train-test-validation-split 
+- **Update:** After discussion with the team, 70/15/15 and 50/25/25 (2022 for training, first half of 2023 for validation, second half of 2023 for testing) will be used only as an inicial fixed splits for experimenting. Cross validation in time series and cross validation with blocked split will be made (refer do D-009). 
+- **References**
+  - https://www.lightly.ai/blog/train-test-validation-split
   - https://developers.google.com/machine-learning/crash-course/overfitting/dividing-datasets
   - https://datature.io/glossary/dataset-splitting
   - https://www.researchgate.net/figure/Data-splitting-strategy-based-on-temporal-splitting-The-data-set-is-split-into-train_fig1_37839326
-- **Discussion with the team**: Decide if the splitting should be strictly 70/15/15 or by calendar periods as days could be cut in half (appearing in the same split)
+- **Discussion with the team:** Decide if the splitting should be strictly 70/15/15 or by calendar periods as days could be cut in half (appearing in the same split)
 - **Owner:** Miguel
 
-## D-009: Stratification by target (2026-10-18)
-- **Context:** Stratified splitting preserves the class distribution in each subset, in our case: *Training*, *Validation* and *Testing*. By stratifying by the target, we can avoid potential issues where certain groups are overrepresented or underrepresented in the dataset splits.
-- **Why** By the analysis done the dataset, the data related to flight delays is unbalenced: 79.18% *on_time*, 13.89% *moderate_delay*, 6.93% *severe_delay*. If no stratification were made, there would be the possibility of test or validation split having very little examples of *severe_delay*, negatively affecting the model evaluation.
-- **Decision:** Stratification by target will be used 
-- **References** 
-  - https://datature.io/glossary/dataset-splitting
-  - https://medium.com/@hlfzeus/stratified-splitting-with-train-test-split-using-target-and-group-variables-part-1-f3dbe5ce84fd
-  - https://towardsdatascience.com/stratified-sampling-you-may-have-been-splitting-your-dataset-all-wrong-8cfdd0d32502
+## D-009: Time-series cross-validation strategies (2026-10-21)
+- **Context:** The initial temporal holdouts in D-008 provide a useful first benchmark, but a single train/validation/test split can make model selection dependent on one particular period. The data is ordered in time, and the production use case is to predict future flights from historical flights. Therefore, conventional random K-fold cross-validation is not appropriate because it can train on future observations and evaluate on past observations. However, for the sake of experimenting and comparison with future metrics, tests will be made with 70/15/15 and 50/25/25 (train on 2022, validate on the first half of 2023, test on the second half of 2023)
+- **Decision:** We will keep three separate dataset roles throughout the workflow: Training, Validation and Testing.
+
+  After discussion with the professor and searching on this matter, two data leakage-safe validation strategies will be tested:
+  1. **Expanding-window (rolling-origin) validation:** each fold trains on an earlier period and validates on the immediately following period. The training window grows for each fold, allowing the model to use all history available at that point in time.
+  2. **Blocked time-series validation:** the data is divided into consecutive, non-overlapping time blocks. Each fold uses earlier block(s) for training and a later block for validation, without shuffling observations across time.
+  There is also the possibility of making these experiments but with a fixed test split. 
+- **How and why:**
+  - All folds must preserve chronological order: training observations always precede validation observations.
+  - Splits must be made on complete calendar dates so flights from one day cannot appear in more than one partition.
+  - The target must not be stratified across folds. Different class proportions between periods are a property of the data and should remain visible during evaluation.
+- **Trade-offs:**
+  - Fixed-window blocked validation gives comparable training/validation periods within each fold, but may use less history than is available in later periods.
+  - Expanding-window validation reflects the production scenario and uses all history available at each fold, but later folds contain more training data and are not fully independent.
+- **References:**
+  - https://towardsdatascience.com/reduce-bias-in-time-series-cross-validation-with-blocked-split-4ecbfc88f5a4/ (blocked time-series validation)
+  - https://medium.com/@soumyachess1496/cross-validation-in-time-series-566ae4981ce4 (time-series cross-validation)
+  - https://scikit-learn.org/stable/modules/cross_validation.html#time-series-split (TimeSeriesSplit)
 - **Owner:** Miguel

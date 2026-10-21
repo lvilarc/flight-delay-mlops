@@ -19,32 +19,43 @@ def split_dataset(
     if "FL_DATE" not in df.columns:
         raise ValueError("The dataset must contain FL_DATE for a temporal split")
 
-    # Sort by date, then split into train/validation/test
+    # Sort by calendar date, then split only between complete dates.
     ordered = df.copy()
     ordered["_split_date"] = pd.to_datetime(
         ordered["FL_DATE"],
         format="%m/%d/%Y %I:%M:%S %p",
         errors="raise",
-    )
+    ).dt.normalize()
     
-    # Sort the dataset by the temporary _split_date column, using a stable sort to maintain the order of rows with the same date. 
-    # Then drop the _split_date column and reset the index of the DataFrame.
-    ordered = (
-        ordered
-        .sort_values("_split_date", kind="stable")
-        .drop(columns="_split_date")
-        .reset_index(drop=True)
+    # Sort by _split_date to ensure that the split is chronological
+    ordered = ordered.sort_values("_split_date", kind="stable").reset_index(drop=True)
+
+    # Get the unique dates in chronological order
+    dates = ordered["_split_date"].drop_duplicates().tolist()
+
+    # Calculate the indices for the splits based on the ratios
+    train_date_end = int(len(dates) * train_ratio)
+    validation_date_end = train_date_end + int(len(dates) * validation_ratio)
+
+    # Create sets of dates for each partition
+    train_dates = set(dates[:train_date_end])
+    validation_dates = set(dates[train_date_end:validation_date_end])
+    test_dates = set(dates[validation_date_end:])
+
+    # Create the partitions based on the date sets
+    train_df = ordered[ordered["_split_date"].isin(train_dates)].copy()
+    validation_df = ordered[ordered["_split_date"].isin(validation_dates)].copy()
+    test_df = ordered[ordered["_split_date"].isin(test_dates)].copy()
+
+    # Check if any of the partitions are empty
+    if not train_dates or not validation_dates or not test_dates:
+        raise ValueError("The split ratios leave an empty temporal partition.")
+
+    return (
+        train_df.drop(columns="_split_date").reset_index(drop=True),
+        validation_df.drop(columns="_split_date").reset_index(drop=True),
+        test_df.drop(columns="_split_date").reset_index(drop=True),
     )
-
-    # Calculate the indices for splitting the dataset based on the specified ratios.
-    train_end = int(len(ordered) * train_ratio)
-    validation_end = train_end + int(len(ordered) * validation_ratio)
-
-    train_df = ordered.iloc[:train_end].copy()
-    validation_df = ordered.iloc[train_end:validation_end].copy()
-    test_df = ordered.iloc[validation_end:].copy()
-
-    return train_df, validation_df, test_df
 
 
 if __name__ == "__main__":
