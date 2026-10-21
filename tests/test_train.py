@@ -104,6 +104,8 @@ def fake_env(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("overrides", [
+    ["model=dummy"],
+    ["model=dummy", "models.dummy.strategy=stratified"],
     ["model=logreg"],
     ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2"],
 ])

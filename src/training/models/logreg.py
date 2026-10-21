@@ -1,4 +1,4 @@
-"""Logistic regression: the baseline. A simple linear model to measure the other models against."""
+"""Logistic regression: the simplest real model, to measure the more complex ones against."""
 
 from sklearn.linear_model import LogisticRegression
 

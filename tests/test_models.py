@@ -2,12 +2,14 @@
 
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import pytest
 import yaml
 
 pytest.importorskip("lightgbm")  # only installed with the train group
 
-from src.training.models import MODELS, build_model
+from src.training.models import MODELS, build_model, build_pipeline, fit_params
 
 TRAIN = yaml.safe_load((Path(__file__).parents[1] / "configs" / "train.yaml").read_text())
 
@@ -29,6 +31,14 @@ def test_every_block_builds(name):
         assert params[key] == value
 
 
+def test_dummy_most_frequent_learns_the_majority_from_training_labels():
+    """The floor model predicts the most common training class for every row, whatever the features."""
+    X = pd.DataFrame({"DISTANCE": [1.0, 2.0, 3.0, 4.0]})
+    y = ["moderate_delay", "moderate_delay", "moderate_delay", "on_time"]
+    model = build_model("dummy", {"strategy": "most_frequent"}, seed=0).fit(X, y)
+    assert list(model.predict(X)) == ["moderate_delay"] * 4
+
+
 def test_unknown_param_is_rejected():
     """A typo like `num_leave` fails instead of being silently ignored by LightGBM."""
     with pytest.raises(ValueError, match="num_leave"):
@@ -45,3 +55,28 @@ def test_unknown_model_name_is_rejected():
     """A name that is not in MODELS fails with the list of valid names."""
     with pytest.raises(ValueError, match="logreg"):
         build_model("lightgbm", {}, seed=0)
+
+
+def test_lgbm_treats_categories_as_categories():
+    """LightGBM splits on groups of airports, not on alphabetical ranges of their codes.
+
+    Every third airport is "bad", so the bad ones are scattered through the alphabet: only
+    category splits can separate them in a few trees.
+    """
+    groups = {"numeric": ["DISTANCE"], "categorical": ["ORIGIN"], "calendar": []}
+    rng = np.random.default_rng(0)
+    airports = [f"A{i:02d}" for i in range(40)]
+    X = pd.DataFrame({"ORIGIN": pd.Categorical(rng.choice(airports, 3000)), "DISTANCE": rng.uniform(100, 2000, 3000)})
+    y = np.where(X["ORIGIN"].isin(airports[::3]), "severe_delay", "on_time")
+
+    pipeline = build_pipeline("lgbm", {"n_estimators": 5, "num_leaves": 4}, seed=0, groups=groups)
+    pipeline.fit(X, y, **fit_params("lgbm", groups))
+
+    origin_info = pipeline.named_steps["model"].booster_.dump_model()["feature_infos"]["Column_0"]
+    assert "values" in origin_info, "ORIGIN was treated as a number, not a category"
+    assert (pipeline.predict(X) == y).mean() == 1.0
+
+
+def test_models_without_fit_params_get_none():
+    """Models that need no fit-time settings get an empty dict."""
+    assert fit_params("logreg", {"numeric": [], "categorical": ["ORIGIN"], "calendar": []}) == {}

@@ -38,6 +38,15 @@ def tree_preprocessing(groups: dict[str, list[str]]) -> ColumnTransformer:
 
     Trees split on thresholds, so numbers and hhmm times can be used as they are. Categories not
     seen in training get the code -1 instead of failing.
+
+    The category columns come first in the output, in the order of groups["categorical"]
+    (see tree_categorical_positions). The codes are only labels: a model must be told these
+    columns are categories, or it reads ATL=15 < JFK=180 as an order that means nothing.
     """
     encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1, encoded_missing_value=-1)
     return ColumnTransformer([("categories", encoder, groups["categorical"])], remainder="passthrough")
+
+
+def tree_categorical_positions(groups: dict[str, list[str]]) -> list[int]:
+    """Column positions of the categories in tree_preprocessing's output (they come first)."""
+    return list(range(len(groups["categorical"])))

@@ -18,11 +18,12 @@ from typing import Any
 
 from sklearn.pipeline import Pipeline
 
-from src.training.models import lgbm, logreg
+from src.training.models import dummy, lgbm, logreg
 from src.training.models.base import Classifier, ModelSpec
 
 MODELS: dict[str, ModelSpec] = {
-    "logreg": logreg.SPEC,   # baseline
+    "dummy": dummy.SPEC,     # floor: ignores the features
+    "logreg": logreg.SPEC,   # simplest real model
     "lgbm": lgbm.SPEC,
 }
 
@@ -60,3 +61,15 @@ def build_pipeline(name: str, params: dict[str, Any], seed: int, groups: dict[st
     """
     model = build_model(name, params, seed)    # checks the name and params first
     return Pipeline([("preprocess", get_spec(name).preprocessing(groups)), ("model", model)])
+
+
+def fit_params(name: str, groups: dict[str, list[str]]) -> dict[str, Any]:
+    """The model's fit() settings that depend on the features, named for the pipeline's fit().
+
+    Pipeline.fit passes `model__<key>` to the step named "model", so {"categorical_feature": [...]}
+    becomes {"model__categorical_feature": [...]}. Empty for models that need none.
+    """
+    spec_fit_params = get_spec(name).fit_params
+    if spec_fit_params is None:
+        return {}
+    return {f"model__{key}": value for key, value in spec_fit_params(groups).items()}
