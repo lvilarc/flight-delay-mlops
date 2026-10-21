@@ -26,7 +26,9 @@ model: lgbm
 # One block per model, keyed by the name in src/training/models.py (MODELS).
 # Params go to the model class unchanged, under their scikit-learn API names.
 models:
-  logreg:                          # baseline: sklearn LogisticRegression
+  dummy:                           # floor: sklearn DummyClassifier, ignores the features
+    strategy: most_frequent        # or stratified (random guesses with the training class mix)
+  logreg:                          # simplest real model: sklearn LogisticRegression
     C: 1.0
     max_iter: 1000
     class_weight: balanced

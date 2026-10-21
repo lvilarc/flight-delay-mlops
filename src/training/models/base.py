@@ -39,8 +39,11 @@ class ModelSpec:
     - preprocessing: builds the input transformation from the grouped features.
     - skops_trusted_types: extra types MLflow must trust to load the saved model (skops format).
       If one is missing, tests/test_train.py fails and names it.
+    - fit_params: settings passed to the model's fit() that depend on the features, e.g. which
+      columns are categories. Set by the code, not the config, since they follow from `features`.
     """
 
     estimator: Callable[..., Classifier]
     preprocessing: Callable[[dict[str, list[str]]], ColumnTransformer]
     skops_trusted_types: tuple[str, ...] = ()
+    fit_params: Callable[[dict[str, list[str]]], dict[str, Any]] | None = None

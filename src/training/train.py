@@ -21,7 +21,7 @@ import pandas as pd
 import yaml
 
 from src.training import dataset, evaluate, tracking
-from src.training.models import build_pipeline, get_spec
+from src.training.models import build_pipeline, fit_params, get_spec
 
 DEFAULT_CONFIG = dataset.PROJECT_ROOT / "configs" / "train.yaml"
 
@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"Training {name}...", flush=True)
         start = time.perf_counter()
-        pipeline.fit(train[features], train["target"])
+        pipeline.fit(train[features], train["target"], **fit_params(name, groups))
         fit_seconds = time.perf_counter() - start
         del train                                   # free memory before predicting
 
