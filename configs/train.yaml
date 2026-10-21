@@ -1,0 +1,39 @@
+# configs/train.yaml
+#
+# What one training run does. Experiments change this file, not the code.
+# Logged as an artifact of every MLflow run (D-006), so each model can be traced back to it.
+#
+# Usage: python -m src.training.train --config configs/train.yaml
+
+# Subset of allowed_features in configs/allowed_columns.yaml (D-002). Shared by every model.
+features:
+  - CRS_DEP_TIME
+  - CRS_ARR_TIME
+  - CRS_ELAPSED_TIME
+  - DISTANCE
+  - OP_UNIQUE_CARRIER
+  - ORIGIN
+  - DEST
+  - ORIGIN_STATE_ABR
+  - DEST_STATE_ABR
+  - MONTH
+  - DAY_OF_WEEK
+  - DAY_OF_MONTH
+
+# Which block in `models` to train. Also the start of the MLflow run name: <model>-<YYYYMMDD-HHMM>.
+model: lgbm
+
+# One block per model, keyed by the name in src/training/models.py (MODELS).
+# Params go to the model class unchanged, under their scikit-learn API names.
+models:
+  logreg:                          # baseline: sklearn LogisticRegression
+    C: 1.0
+    max_iter: 1000
+    class_weight: balanced
+  lgbm:                            # lightgbm LGBMClassifier
+    n_estimators: 500
+    learning_rate: 0.05
+    num_leaves: 63
+    class_weight: balanced
+
+seed: 42                           # passed to every model as random_state
