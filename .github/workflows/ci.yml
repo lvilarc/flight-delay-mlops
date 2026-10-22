@@ -61,3 +61,6 @@ jobs:
 
       - name: Build API Docker container
         run: docker build -f docker/api.Dockerfile -t flight-api:ci .
+
+      - name: Build Training Docker container
+        run: docker build -f docker/train.Dockerfile -t flight-train:ci .
