@@ -36,7 +36,8 @@ class ModelSpec:
     """Everything specific to one model, declared once in its own file (e.g. models/lgbm.py).
 
     - estimator: the model class; the config block's params are passed to it unchanged.
-    - preprocessing: builds the input transformation from the grouped features.
+    - preprocessing: builds the input transformation from the grouped features. None means the
+      model takes the raw columns unchanged (e.g. the dummy, which ignores them).
     - skops_trusted_types: extra types MLflow must trust to load the saved model (skops format).
       If one is missing, tests/test_train.py fails and names it.
     - fit_params: settings passed to the model's fit() that depend on the features, e.g. which
@@ -44,6 +45,6 @@ class ModelSpec:
     """
 
     estimator: Callable[..., Classifier]
-    preprocessing: Callable[[dict[str, list[str]]], ColumnTransformer]
+    preprocessing: Callable[[dict[str, list[str]]], ColumnTransformer] | None = None
     skops_trusted_types: tuple[str, ...] = ()
     fit_params: Callable[[dict[str, list[str]]], dict[str, Any]] | None = None

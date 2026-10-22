@@ -58,9 +58,13 @@ def build_pipeline(name: str, params: dict[str, Any], seed: int, groups: dict[st
     """Preprocessing + model in one pipeline, so training and serving transform the inputs the same way.
 
     `groups` are the features grouped as in allowed_features (see dataset.feature_groups).
+    A model without preprocessing gets "passthrough": the raw columns reach it unchanged, and the
+    pipeline keeps the same two steps for every model.
     """
     model = build_model(name, params, seed)    # checks the name and params first
-    return Pipeline([("preprocess", get_spec(name).preprocessing(groups)), ("model", model)])
+    preprocessing = get_spec(name).preprocessing
+    preprocess = "passthrough" if preprocessing is None else preprocessing(groups)
+    return Pipeline([("preprocess", preprocess), ("model", model)])
 
 
 def fit_params(name: str, groups: dict[str, list[str]]) -> dict[str, Any]:

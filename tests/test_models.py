@@ -1,4 +1,4 @@
-"""The model blocks in configs/train.yaml must match src/training/models.py, and build_model checks its params."""
+"""The model blocks in configs/train.yaml must match src/training/models/, and build_model checks its params."""
 
 from pathlib import Path
 
@@ -80,3 +80,10 @@ def test_lgbm_treats_categories_as_categories():
 def test_models_without_fit_params_get_none():
     """Models that need no fit-time settings get an empty dict."""
     assert fit_params("logreg", {"numeric": [], "categorical": ["ORIGIN"], "calendar": []}) == {}
+
+
+def test_model_without_preprocessing_gets_the_raw_columns():
+    """The dummy declares no preprocessing, so its pipeline passes the raw columns straight through."""
+    groups = {"numeric": ["DISTANCE"], "categorical": ["ORIGIN"], "calendar": []}
+    pipeline = build_pipeline("dummy", {"strategy": "most_frequent"}, seed=0, groups=groups)
+    assert pipeline.named_steps["preprocess"] == "passthrough"
