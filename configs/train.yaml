@@ -1,7 +1,8 @@
 # configs/train.yaml
 #
-# What one training run does. Experiments change this file, not the code.
-# Logged as an artifact of every MLflow run (D-006), so each model can be traced back to it.
+# The defaults for a training run. One-off experiments override values at run time instead of
+# editing this file, e.g.: python -m src.training.train model=logreg models.logreg.C=0.1
+# Every MLflow run stores the config it actually used (this file plus the overrides) as train.yaml.
 #
 # Usage: python -m src.training.train --config configs/train.yaml
 
@@ -23,7 +24,7 @@ features:
 # Which block in `models` to train. Also the start of the MLflow run name: <model>-<YYYYMMDD-HHMM>.
 model: lgbm
 
-# One block per model, keyed by the name in src/training/models.py (MODELS).
+# One block per model, keyed by its name in MODELS (src/training/models/__init__.py).
 # Params go to the model class unchanged, under their scikit-learn API names.
 models:
   dummy:                           # floor: sklearn DummyClassifier, ignores the features

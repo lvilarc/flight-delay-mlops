@@ -13,7 +13,7 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
-from src.training.dataset import CLASSES
+from src.training.labels import CLASSES
 
 
 def classification_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:

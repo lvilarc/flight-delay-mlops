@@ -32,11 +32,12 @@ from mlflow import MlflowClient
 from mlflow.models import infer_signature
 from mlflow.sklearn import log_model as log_sklearn_model
 
+from src.training.labels import CLASSES
+from src.training.paths import PROJECT_ROOT
+
 EXPERIMENT = "flight-delay"
 REGISTERED_MODEL = "flight-delay"
 CHALLENGER_ALIAS = "challenger"     # promotion to "champion" is a separate, deliberate step
-
-CLASSES = ["on_time", "moderate_delay", "severe_delay"]
 
 REQUIRED_METRICS = [
     "macro_f1",
@@ -46,9 +47,13 @@ REQUIRED_METRICS = [
 
 
 def _git(*args: str) -> str | None:
-    """Run a git command and return its output, or None if git is missing or the command fails."""
+    """Run a git command in the project root and return its output, or None if git is missing or fails.
+
+    Running it in the project root, not the current folder, keeps the git tags right wherever
+    train.py is started from (a CI runner or a cron job may start elsewhere).
+    """
     try:
-        out = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+        out = subprocess.run(["git", *args], capture_output=True, text=True, check=True, cwd=PROJECT_ROOT)
         return out.stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None

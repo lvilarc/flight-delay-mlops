@@ -4,8 +4,8 @@ First version of the data loading, only for the first training tests. The split 
 calendar split (train = 2022, validation = 2023 Jan-Jun, test = 2023 Jul-Dec) and is not final:
 it will be replaced once the data pipeline and the split decision (D-008) are settled.
 
-Rows and target follow configs/allowed_columns.yaml: cancelled, diverted and rows without
-ARR_DELAY are dropped, and ARR_DELAY becomes the 3-class target.
+Rows follow configs/allowed_columns.yaml: cancelled, diverted and rows without ARR_DELAY are
+dropped. The target comes from src/training/labels.py, which stays when this module is replaced.
 """
 
 from collections.abc import Hashable
@@ -15,7 +15,9 @@ from typing import Any
 import pandas as pd
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from src.training.labels import delay_class
+from src.training.paths import PROJECT_ROOT
+
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 COLUMNS_FILE = PROJECT_ROOT / "configs" / "allowed_columns.yaml"
 
@@ -26,7 +28,6 @@ SPLITS = {                                  # inclusive months, one CSV per mont
     "test": ("2023-07", "2023-12"),
 }
 
-CLASSES = ["on_time", "moderate_delay", "severe_delay"]
 DATE_FORMAT = "%m/%d/%Y %I:%M:%S %p"        # FL_DATE in the CSVs: "1/1/2022 12:00:00 AM"
 
 
@@ -70,9 +71,7 @@ def _load_month(path: Path, features: list[str], categorical: list[str]) -> pd.D
             month[col] = month[col].astype("int16" if pd.api.types.is_integer_dtype(month[col]) else "float32")
     month = month.loc[(month.CANCELLED == 0) & (month.DIVERTED == 0) & month.ARR_DELAY.notna()]
     month["FL_DATE"] = pd.to_datetime(month.FL_DATE, format=DATE_FORMAT)
-    month["target"] = pd.cut(
-        month.ARR_DELAY, [-float("inf"), 15, 60, float("inf")], right=False, labels=CLASSES
-    )
+    month["target"] = delay_class(month.ARR_DELAY)
     return month.filter(items=[*features, "FL_DATE", "target"])
 
 

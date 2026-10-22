@@ -3,11 +3,13 @@
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 mlflow = pytest.importorskip("mlflow")  # only installed with the train group
 pytest.importorskip("lightgbm")
 
 from src.training import dataset, train
+from src.training.labels import CLASSES
 
 
 @pytest.fixture
@@ -70,6 +72,30 @@ def test_feature_groups_rejects_columns_that_are_not_allowed():
         dataset.feature_groups(["DISTANCE", "ARR_TIME"])
 
 
+def test_row_filter_matches_the_yaml(tmp_path):
+    """dataset.py keeps exactly the rows that row_filter in configs/allowed_columns.yaml keeps.
+
+    The filter is written in code; this checks it against the yaml rules on rows that test each
+    rule alone (cancelled, diverted, no delay) and in combination.
+    """
+    rows = pd.DataFrame({
+        "DISTANCE": [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0],    # identifies each row
+        "CANCELLED": [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "DIVERTED": [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        "ARR_DELAY": [5.0, np.nan, np.nan, np.nan, 20.0, 30.0, 70.0],
+        "FL_DATE": "1/1/2022 12:00:00 AM",
+    })
+    rows.to_csv(tmp_path / "ontime_2022_01.csv", index=False)
+
+    rule = yaml.safe_load(dataset.COLUMNS_FILE.read_text())["row_filter"]
+    keep = rows[list(rule["equals"])].eq(pd.Series(rule["equals"])).all(axis=1)
+    keep &= rows[rule["not_null"]].notna().all(axis=1)
+    expected = sorted(rows.loc[keep, "DISTANCE"])
+
+    loaded = dataset._load_month(tmp_path / "ontime_2022_01.csv", ["DISTANCE"], categorical=[])
+    assert sorted(loaded["DISTANCE"]) == expected
+
+
 # ---------------------------------------------------------------- full run
 
 def write_fake_month(path, year, month, rng, n=30):
@@ -119,8 +145,11 @@ def test_full_run_logs_and_registers_a_working_model(fake_env, overrides):
 
     run = client.get_run(model_version.run_id)
     assert run.data.params["model"] == overrides[0].removeprefix("model=")
-    assert run.data.params["train_start"] == "2022-01-01"
-    assert run.data.params["val_end"] <= "2023-06-30"
+    # The fake data has random days, so the exact first/last days vary; the months must not
+    assert run.data.params["train_start"].startswith("2022-01")
+    assert run.data.params["train_end"].startswith("2022-12")
+    assert run.data.params["val_start"].startswith("2023-01")
+    assert run.data.params["val_end"].startswith("2023-06")
     assert 0 <= run.data.metrics["macro_f1"] <= 1
 
     # The served model takes raw columns typed as src/api/schemas.py sends them: int, float, str
@@ -131,4 +160,4 @@ def test_full_run_logs_and_registers_a_working_model(fake_env, overrides):
         "ORIGIN_STATE_ABR": "MA", "DEST_STATE_ABR": "GA",
         "MONTH": 7, "DAY_OF_WEEK": 3, "DAY_OF_MONTH": 15,
     }])
-    assert loaded.predict(request)[0] in dataset.CLASSES
+    assert loaded.predict(request)[0] in CLASSES
