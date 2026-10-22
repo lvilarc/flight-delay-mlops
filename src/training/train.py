@@ -22,8 +22,9 @@ import yaml
 
 from src.training import dataset, evaluate, tracking
 from src.training.models import build_pipeline, fit_params, get_spec
+from src.training.paths import PROJECT_ROOT
 
-DEFAULT_CONFIG = dataset.PROJECT_ROOT / "configs" / "train.yaml"
+DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "train.yaml"
 
 
 def apply_override(config: dict[str, Any], item: str) -> None:
@@ -127,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         version = tracking.log_model(pipeline, input_example(validation.filter(items=features)),
                                      get_spec(name).skops_trusted_types)
 
-    print(f"Done in {fit_seconds:.0f}s: macro_f1={metrics['macro_f1']:.3f}, "
+    print(f"Trained in {fit_seconds:.0f}s: macro_f1={metrics['macro_f1']:.3f}, "
           f"recall_severe_delay={metrics['recall_severe_delay']:.3f}, "
           f"registered {tracking.REGISTERED_MODEL} v{version} as {tracking.CHALLENGER_ALIAS}")
     return version

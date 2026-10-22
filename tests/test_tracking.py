@@ -18,6 +18,7 @@ TRAIN_YAML = Path(__file__).parents[1] / "configs" / "train.yaml"
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    """A throwaway MLflow store in tmp_path, and a raw folder with one tiny CSV (for data_version)."""
     monkeypatch.chdir(tmp_path)  # a sqlite store puts artifacts in ./mlruns
     monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path}/mlflow.db")
@@ -29,22 +30,26 @@ def store(tmp_path, monkeypatch):
 
 @pytest.fixture
 def model_and_data():
+    """A tiny fitted model with all three classes, and its input data."""
     X = pd.DataFrame({"DISTANCE": [100.0, 200.0, 300.0, 400.0, 500.0, 600.0]})
     y = ["on_time", "on_time", "moderate_delay", "moderate_delay", "severe_delay", "severe_delay"]
     return LogisticRegression().fit(X, y), X
 
 
 def all_metrics(value=0.5):
+    """Every D-006 metric, all set to the same value."""
     return {name: value for name in tracking.REQUIRED_METRICS}
 
 
 def test_requires_tracking_uri(monkeypatch, tmp_path):
+    """Without MLFLOW_TRACKING_URI the run refuses to start, instead of silently writing to ./mlruns."""
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     with pytest.raises(RuntimeError, match="MLFLOW_TRACKING_URI"), tracking.start_run("lgbm", tmp_path):
         pass
 
 
 def test_full_run_follows_d006(store, model_and_data):
+    """A full run logs the D-006 params, metrics, tags and artifacts, and registers a loadable challenger."""
     model, X = model_and_data
     with tracking.start_run("logreg", store) as run:
         tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "calendar",
@@ -90,6 +95,7 @@ def test_log_config_saves_the_config_after_overrides(store):
 
 
 def test_missing_metric_is_rejected(store):
+    """A run missing a D-006 metric fails and names it, so every run stays comparable."""
     metrics = all_metrics()
     del metrics["recall_severe_delay"]
     with tracking.start_run("lgbm", store), pytest.raises(ValueError, match="recall_severe_delay"):
@@ -97,6 +103,7 @@ def test_missing_metric_is_rejected(store):
 
 
 def test_data_version_changes_with_files(tmp_path):
+    """Adding a raw file changes data_version."""
     (tmp_path / "ontime_2022_01.csv").write_text("a")
     first = tracking.data_version(tmp_path)
     (tmp_path / "ontime_2022_02.csv").write_text("b")

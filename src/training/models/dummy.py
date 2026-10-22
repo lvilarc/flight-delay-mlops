@@ -5,15 +5,12 @@ Strategies (models.dummy.strategy in configs/train.yaml):
 - stratified: guesses at random with the class mix of the training labels (seeded by `seed`).
 
 It learns only from the training labels, like any other model, so it never sees the
-class mix of validation or test.
+class mix of validation or test. It takes the raw columns with no preprocessing, since it
+never looks at them.
 """
 
 from sklearn.dummy import DummyClassifier
 
 from src.training.models.base import ModelSpec
-from src.training.models.preprocessing import tree_preprocessing
 
-SPEC = ModelSpec(
-    estimator=DummyClassifier,
-    preprocessing=tree_preprocessing,   # the features are ignored; the cheapest valid transformation
-)
+SPEC = ModelSpec(estimator=DummyClassifier)
