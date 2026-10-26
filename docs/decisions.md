@@ -82,7 +82,6 @@
   - https://developers.google.com/machine-learning/crash-course/overfitting/dividing-datasets
   - https://datature.io/glossary/dataset-splitting
   - https://www.researchgate.net/figure/Data-splitting-strategy-based-on-temporal-splitting-The-data-set-is-split-into-train_fig1_37839326
-- **Discussion with the team:** Decide if the splitting should be strictly 70/15/15 or by calendar periods as days could be cut in half (appearing in the same split)
 - **Owner:** Miguel
 
 ## D-009: Time-series cross-validation strategies (2026-10-21)
@@ -92,11 +91,11 @@
   After discussion with the professor and searching on this matter, two data leakage-safe validation strategies will be tested:
   1. **Expanding-window (rolling-origin) validation:** each fold trains on an earlier period and validates on the immediately following period. The training window grows for each fold, allowing the model to use all history available at that point in time.
   2. **Blocked time-series validation:** the data is divided into consecutive, non-overlapping time blocks. Each fold uses earlier block(s) for training and a later block for validation, without shuffling observations across time.
-  There is also the possibility of making these experiments but with a fixed test split. 
 - **How and why:**
   - All folds must preserve chronological order: training observations always precede validation observations.
   - Splits must be made on complete calendar dates so flights from one day cannot appear in more than one partition.
   - The target must not be stratified across folds. Different class proportions between periods are a property of the data and should remain visible during evaluation.
+  - The test split is fixed, it being the last 15% of the dataset. This way, as a starting point,there is one less variable to work with and figure out if it is decisive in the results of model training. This was also discussed with the professor.
 - **Trade-offs:**
   - Fixed-window blocked validation gives comparable training/validation periods within each fold, but may use less history than is available in later periods.
   - Expanding-window validation reflects the production scenario and uses all history available at each fold, but later folds contain more training data and are not fully independent.
@@ -104,4 +103,5 @@
   - https://towardsdatascience.com/reduce-bias-in-time-series-cross-validation-with-blocked-split-4ecbfc88f5a4/ (blocked time-series validation)
   - https://medium.com/@soumyachess1496/cross-validation-in-time-series-566ae4981ce4 (time-series cross-validation)
   - https://scikit-learn.org/stable/modules/cross_validation.html#time-series-split (TimeSeriesSplit)
+- **Discussion with the team:** Is it better to leave the test split fixed? Or would it be better to also change it with each fold and/or time block? In the first fold, the validation is bigger than the train, is this a problem?
 - **Owner:** Miguel
