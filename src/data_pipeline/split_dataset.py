@@ -32,7 +32,7 @@ def _select_dates(ordered: pd.DataFrame,dates: list[pd.Timestamp],) -> pd.DataFr
     )
 
 
-def dataset_expanding_window_splits(df: pd.DataFrame,n_folds: int = 4,test_ratio: float = 0.15,
+def dataset_expanding_window_splits(df: pd.DataFrame,n_folds: int = 3,test_ratio: float = 0.15,
 ) -> tuple[list[tuple[pd.DataFrame, pd.DataFrame]], pd.DataFrame]:
     """Create expanding-window train/validation folds and a fixed final test split."""
     if n_folds < 1:
@@ -50,16 +50,29 @@ def dataset_expanding_window_splits(df: pd.DataFrame,n_folds: int = 4,test_ratio
             "The dataset does not contain enough dates for the requested splits."
         )
 
-    # Calculate the boundaries for the expanding windows
-    boundaries = [
-        int(len(development_dates) * index / (n_folds + 1))
-        for index in range(n_folds + 2)
-    ]
+    # Calculate the boundaries for the expanding windows.
+    # With n_folds=3, we need four blocks: three validation blocks
+    # and the initial training block.
+    boundaries = []
+    total_blocks = n_folds + 1
+
+    # We need one boundary at the start of every block and one at the end.
+    # For 80 development dates and four blocks, this gives:
+    # boundaries = [0, 20, 40, 60, 80].
+    for index in range(total_blocks + 1):
+        # index is a position between 0 and total_blocks, hence the + 1. The boundary
+        # is the corresponding position in development_dates.
+        boundary = int(
+            len(development_dates) * index / total_blocks
+        )
+        boundaries.append(boundary)
+        
     folds = []
-    # if for example n_folds=3, boundaries will be [0, 20, 40, 60, 80], and the folds will be:
-    # fold 0: train_dates = development_dates[0:20], validation_dates = development_dates[20:40]
-    # fold 1: train_dates = development_dates[0:40], validation_dates = development_dates[40:60]
-    # fold 2: train_dates = development_dates[0:60], validation_dates = development_dates[60:80]
+    # The final test set is not included here; it starts after the last
+    # development date.
+    # Fold 1: train [0:20], validation [20:40]
+    # Fold 2: train [0:40], validation [40:60]
+    # Fold 3: train [0:60], validation [60:80]
     for fold in range(n_folds):
         train_dates = development_dates[:boundaries[fold + 1]]
         validation_dates = development_dates[
@@ -74,6 +87,61 @@ def dataset_expanding_window_splits(df: pd.DataFrame,n_folds: int = 4,test_ratio
 
     return folds, _select_dates(ordered, test_dates)
 
+def dataset_blocked_time_series_splits(df: pd.DataFrame,n_folds: int = 3,test_ratio: float = 0.15,
+) -> tuple[list[tuple[pd.DataFrame, pd.DataFrame]], pd.DataFrame]:
+    """Create blocked time series train/validation folds and a fixed final test split."""
+    if n_folds < 1:
+        raise ValueError("n_folds must be at least 1")
+    if not 0 < test_ratio < 1:
+        raise ValueError("test_ratio must be between 0 and 1")
+
+    ordered, dates = _ordered_by_date(df)
+    test_start = int(len(dates) * (1 - test_ratio))
+    development_dates = dates[:test_start]
+    test_dates = dates[test_start:]
+
+    if len(development_dates) < 2 * n_folds or not test_dates:
+        raise ValueError(
+            "The dataset does not contain enough dates for the requested splits."
+        )
+
+    # A blocked fold uses two consecutive blocks: one for training and one
+    # for validation. Therefore, n_folds requires 2 * n_folds blocks.
+    #
+    # Boundaries are positions in development_dates, not dates themselves.
+    # The formula divides the development dates into 2 * n_folds blocks.
+    # For n_folds=3 and 120 development dates:
+    #   total_blocks = 2 * 3 = 6
+    #   boundaries = [0, 20, 40, 60, 80, 100, 120]
+    #
+    # Each pair of consecutive boundaries defines one block. The first
+    # block in each pair is training and the second is validation.
+    boundaries = []
+    total_blocks = 2 * n_folds
+
+    for index in range(total_blocks + 1):
+        boundary = int(len(development_dates) * index / total_blocks)
+        boundaries.append(boundary)
+        
+    folds = []
+    # Using the example above:
+    #   Fold 1: train [0:20],   validation [20:40]
+    #   Fold 2: train [40:60],  validation [60:80]
+    #   Fold 3: train [80:100], validation [100:120]
+    # The fixed final test set is not included in these boundaries.
+    for fold in range(n_folds):
+        train_dates = development_dates[boundaries[fold*2]:boundaries[(fold*2)+1]]
+        validation_dates = development_dates[
+            boundaries[(fold*2)+1] : boundaries[(fold*2)+2]
+        ]
+        folds.append(
+            (
+                _select_dates(ordered, train_dates),
+                _select_dates(ordered, validation_dates),
+            )
+        )
+
+    return folds, _select_dates(ordered, test_dates)
 
 def dataset_fixed_splits(
     df,
@@ -110,7 +178,8 @@ def dataset_fixed_splits(
 if __name__ == "__main__":
     df = load_data()
     #train, validation, test = dataset_fixed_splits(df)
-    folds, test = dataset_expanding_window_splits(df)
+    #folds, test = dataset_expanding_window_splits(df)
+    folds, test = dataset_blocked_time_series_splits(df)
     for fold_number, (train, validation) in enumerate(folds, start=1):
         print(f"Fold {fold_number}:")
         print(f"  train:      {len(train):,} rows ({len(train) / len(df):.1%})")

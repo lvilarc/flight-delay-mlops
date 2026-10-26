@@ -103,5 +103,7 @@
   - https://towardsdatascience.com/reduce-bias-in-time-series-cross-validation-with-blocked-split-4ecbfc88f5a4/ (blocked time-series validation)
   - https://medium.com/@soumyachess1496/cross-validation-in-time-series-566ae4981ce4 (time-series cross-validation)
   - https://scikit-learn.org/stable/modules/cross_validation.html#time-series-split (TimeSeriesSplit)
-- **Discussion with the team:** Is it better to leave the test split fixed? Or would it be better to also change it with each fold and/or time block? In the first fold, the validation is bigger than the train, is this a problem?
+- **Discussion with the team:** 
+  - Is it better to leave the test split fixed? Or would it be better to also change it with each fold and/or time block? In the first fold, the validation is bigger than the train, is this a problem?
+  - Should we have def dataset_blocked_time_series_splits and def dataset_expanding_window_splits or just one def for the two? The only thing that chages between them is the code from boundaries = [] until the return of the function
 - **Owner:** Miguel
