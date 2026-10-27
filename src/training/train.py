@@ -1,5 +1,10 @@
 """Train one model from configs/train.yaml and log it to MLflow (D-006).
 
+The split comes from the `split` block (src/training/splits.py). With calendar the run trains once
+and registers that model. With expanding or blocked every fold is trained and scored in its own
+nested run, the parent run gets the mean over the folds, and the registered model is trained
+again on the whole development period. The test period is never loaded here.
+
 Usage:
     python -m src.training.train
     python -m src.training.train --config configs/train.yaml model=logreg models.logreg.C=0.1
@@ -13,14 +18,13 @@ Needs MLFLOW_TRACKING_URI (dev: http://localhost:5000).
 
 import argparse
 import time
-from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import yaml
 
-from src.training import dataset, evaluate, tracking
+from src.training import dataset, evaluate, splits, tracking
 from src.training.models import build_pipeline, fit_params, get_spec
 from src.training.paths import PROJECT_ROOT
 
@@ -60,9 +64,23 @@ def load_config(path: str | Path, overrides: list[str]) -> dict[str, Any]:
     return config
 
 
-def date_range(df: pd.DataFrame) -> tuple[date, date]:
-    """First and last FL_DATE of a split."""
-    return df.FL_DATE.min().date(), df.FL_DATE.max().date()
+def fit(config: dict[str, Any], groups: dict[str, list[str]], train: pd.DataFrame) -> tuple[Any, float]:
+    """A new pipeline for the configured model fitted on `train`, and how many seconds the fit took.
+
+    Each fold and the final model get a new pipeline, so nothing learned in one fold leaks into the next.
+    """
+    name = config["model"]
+    pipeline = build_pipeline(name, config["models"][name], config["seed"], groups)
+    start = time.perf_counter()
+    pipeline.fit(train[config["features"]], train["target"], **fit_params(name, groups))
+    return pipeline, time.perf_counter() - start
+
+
+def score(pipeline: Any, features: list[str], validation: pd.DataFrame) -> tuple[dict[str, float], list[list[int]]]:
+    """D-006 metrics and the confusion matrix of the pipeline on `validation`."""
+    predicted = pipeline.predict(validation[features])
+    return (evaluate.classification_metrics(validation["target"], predicted),
+            evaluate.confusion(validation["target"], predicted))
 
 
 def input_example(X: pd.DataFrame) -> pd.DataFrame:
@@ -90,7 +108,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Load the config, train on the train split, score on validation, log everything. Returns the model version."""
+    """Load the config, measure it on the plan's folds, register the final model, log everything.
+
+    Returns the registered model version.
+    """
     args = parse_args(argv)
     config = load_config(args.config, args.overrides)
 
@@ -100,35 +121,57 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"model: {name!r} has no block under models (blocks: {sorted(config['models'])})")
     params = config["models"][name]
 
-    # Check features and params before the slow part (loading the data)
+    # Check features, params and the split before the slow part (loading the data)
     groups = dataset.feature_groups(features)
-    pipeline = build_pipeline(name, params, seed, groups)
+    build_pipeline(name, params, seed, groups)
     raw_dir = dataset.RAW_DIR
+    split = config["split"]
+    plan = splits.make_plan(split["strategy"], dataset.available_days(raw_dir), split["n_folds"], split["test_ratio"])
 
     with tracking.start_run(name, raw_dir) as run:
-        print(f"Run {run.info.run_name}: loading data...", flush=True)
-        train = dataset.load_split("train", features, raw_dir)
-        validation = dataset.load_split("validation", features, raw_dir)
-        print(f"  train: {len(train):,} rows, validation: {len(validation):,} rows", flush=True)
+        print(f"Run {run.info.run_name}: loading {plan.development[0]}..{plan.development[1]}...", flush=True)
+        data = dataset.load_period(plan.development, features, raw_dir)
+        print(f"  {len(data):,} rows, {plan.strategy} split with {len(plan.folds)} fold(s)", flush=True)
 
-        tracking.log_params(name, params, seed, features, dataset.SPLIT_STRATEGY,
-                            date_range(train), date_range(validation))
+        tracking.log_params(name, params, seed, features, plan.strategy, len(plan.folds),
+                            plan.final_train, plan.validation_span, plan.test)
         tracking.log_config(config)
 
-        print(f"Training {name}...", flush=True)
-        start = time.perf_counter()
-        pipeline.fit(train[features], train["target"], **fit_params(name, groups))
-        fit_seconds = time.perf_counter() - start
-        del train                                   # free memory before predicting
+        if len(plan.folds) == 1:                    # calendar: one holdout, its model is the one registered
+            fold = plan.folds[0]
+            print(f"Training {name} on {fold.train[0]}..{fold.train[1]}...", flush=True)
+            pipeline, fit_seconds = fit(config, groups, dataset.rows_in(data, fold.train))
+            metrics, matrix = score(pipeline, features, dataset.rows_in(data, fold.validation))
+            metrics["fit_seconds"] = fit_seconds
+        else:
+            fold_metrics, fold_matrices = [], []
+            for number, fold in enumerate(plan.folds, start=1):
+                print(f"Fold {number}/{len(plan.folds)}: train {fold.train[0]}..{fold.train[1]}, "
+                      f"validation {fold.validation[0]}..{fold.validation[1]}", flush=True)
+                with tracking.start_fold_run(number, fold.train, fold.validation):
+                    fold_model, fit_seconds = fit(config, groups, dataset.rows_in(data, fold.train))
+                    scores, fold_matrix = score(fold_model, features, dataset.rows_in(data, fold.validation))
+                    del fold_model                  # folds only measure the config
+                    tracking.log_metrics({**scores, "fit_seconds": fit_seconds})
+                    tracking.log_confusion_matrix(fold_matrix)
+                print(f"  macro_f1={scores['macro_f1']:.3f}", flush=True)
+                fold_metrics.append({**scores, "fit_seconds": fit_seconds})
+                fold_matrices.append(fold_matrix)
+            metrics = evaluate.mean_over_folds(fold_metrics)
+            matrix = evaluate.sum_confusions(fold_matrices)
 
-        predicted = pipeline.predict(validation[features])
-        metrics = evaluate.classification_metrics(validation["target"], predicted)
-        tracking.log_metrics({**metrics, "fit_seconds": fit_seconds})
-        tracking.log_confusion_matrix(evaluate.confusion(validation["target"], predicted))
-        version = tracking.log_model(pipeline, input_example(validation.filter(items=features)),
-                                     get_spec(name).skops_trusted_types)
+            print(f"Training the final {name} on {plan.final_train[0]}..{plan.final_train[1]}...", flush=True)
+            pipeline, final_seconds = fit(config, groups, dataset.rows_in(data, plan.final_train))
+            metrics["final_fit_seconds"] = final_seconds
 
-    print(f"Trained in {fit_seconds:.0f}s: macro_f1={metrics['macro_f1']:.3f}, "
+        tracking.log_metrics(metrics)
+        tracking.log_confusion_matrix(matrix)
+        example = input_example(data.filter(items=features))
+        del data                                    # free memory before logging the model
+        version = tracking.log_model(pipeline, example, get_spec(name).skops_trusted_types)
+
+    spread = f" (std {metrics['macro_f1_std']:.3f} over {len(plan.folds)} folds)" if len(plan.folds) > 1 else ""
+    print(f"macro_f1={metrics['macro_f1']:.3f}{spread}, "
           f"recall_severe_delay={metrics['recall_severe_delay']:.3f}, "
           f"registered {tracking.REGISTERED_MODEL} v{version} as {tracking.CHALLENGER_ALIAS}")
     return version
