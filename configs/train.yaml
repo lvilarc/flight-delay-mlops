@@ -1,0 +1,42 @@
+# configs/train.yaml
+#
+# The defaults for a training run. One-off experiments override values at run time instead of
+# editing this file, e.g.: python -m src.training.train model=logreg models.logreg.C=0.1
+# Every MLflow run stores the config it actually used (this file plus the overrides) as train.yaml.
+#
+# Usage: python -m src.training.train --config configs/train.yaml
+
+# Subset of allowed_features in configs/allowed_columns.yaml (D-002). Shared by every model.
+features:
+  - CRS_DEP_TIME
+  - CRS_ARR_TIME
+  - CRS_ELAPSED_TIME
+  - DISTANCE
+  - OP_UNIQUE_CARRIER
+  - ORIGIN
+  - DEST
+  - ORIGIN_STATE_ABR
+  - DEST_STATE_ABR
+  - MONTH
+  - DAY_OF_WEEK
+  - DAY_OF_MONTH
+
+# Which block in `models` to train. Also the start of the MLflow run name: <model>-<YYYYMMDD-HHMM>.
+model: lgbm
+
+# One block per model, keyed by its name in MODELS (src/training/models/__init__.py).
+# Params go to the model class unchanged, under their scikit-learn API names.
+models:
+  dummy:                           # floor: sklearn DummyClassifier, ignores the features
+    strategy: most_frequent        # or stratified (random guesses with the training class mix)
+  logreg:                          # simplest real model: sklearn LogisticRegression
+    C: 1.0
+    max_iter: 1000
+    class_weight: balanced
+  lgbm:                            # lightgbm LGBMClassifier
+    n_estimators: 500
+    learning_rate: 0.05
+    num_leaves: 63
+    class_weight: balanced
+
+seed: 42                           # passed to every model as random_state

@@ -52,11 +52,12 @@
 - **Decision:**
   - **Server:** clients read `MLFLOW_TRACKING_URI` (dev: `http://localhost:5000`, prod: VM1). Never hardcoded.
   - **Experiment:** `flight-delay`. **Run name:** `<model>-<YYYYMMDD-HHMM>` (e.g. `lgbm-20261020-1430`).
-  - **Params:** model hyperparameters, `features` (the subset used), `train_start`, `train_end`, `val_start`, `val_end`.
+  - **Params:** `model` (the name of the trained model), its hyperparameters only (not the other blocks in the config), `seed`, `features` (the subset used), `split_strategy`, `train_start`, `train_end`, `val_start`, `val_end`.
   - **Metrics (validation set):** `macro_f1` (main metric), plus `precision_<class>`, `recall_<class>` and `f1_<class>` for `on_time`, `moderate_delay`, `severe_delay`. `accuracy` is logged for reference only.
   - **Artifacts:** the model with its signature and an input example, the training config, the confusion matrix.
-  - **Tags:** `git_commit`, `git_branch`, `author`, `data_version`.
-  - **Registry:** model `flight-delay`. Alias `champion` is the version the API serves; `challenger` is a candidate under evaluation. Promotion means moving the `champion` alias.
+  - **Tags:** `git_commit`, `git_branch`, `git_dirty` (`true` if the run used uncommitted code), `author`, `data_version` (number of raw files + a short hash of their names and sizes).
+  - **Registry:** model `flight-delay`. Alias `champion` is the version the API serves; `challenger` is a candidate under evaluation. Promotion means moving the `champion` alias. Every training run registers a new version and moves `challenger` to it; moving `champion` is a separate, deliberate step.
+  - **Code:** `src/training/tracking.py` is the only training module that imports `mlflow`. It refuses to start a run if `MLFLOW_TRACKING_URI` is unset (otherwise MLflow silently writes to a local `./mlruns`).
 - **Why:** Macro-F1 because the classes are imbalanced (79% / 14% / 7%), so accuracy hides poor delay detection. Aliases instead of stages because MLflow is moving away from stages, and the promotion history stays visible in the registry.
 - **Status:** Open to discussion with the team; changes are recorded here.
 - **Owner:** Lucas
