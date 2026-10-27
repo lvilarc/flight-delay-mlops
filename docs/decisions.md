@@ -72,3 +72,19 @@
   - Background job workers are turned off (`MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false`): they serve GenAI features we don't use, and cut the server's memory from about 1.2 GB to about 400 MB.
 - **Trade-off:** Postgres is one more container and a password to manage (in `.env`, never committed). SQLite would be simpler but is less suited to concurrent writes.
 - **Owner:** Lucas
+
+## D-010: Self-hosted GitHub Actions runner on VM1 for CI/CD (2026-10-27)
+- **Context:** The DEI virtual machines (VM1 and VM2) operate inside DEI's private network and are not reachable from the external internet without a VPN. Additionally, running tests, building containers, and training models on the 24-month BTS dataset (~4.5 GB) requires substantial memory, CPU, and local disk access that would quickly exhaust GitHub Actions' free hosted runner limits (7 GB RAM, 2,000 min/month).
+- **Decision:** Run all GitHub Actions CI/CD workflows (`ci.yml`, `train.yml`, `deploy.yml`) on a **self-hosted GitHub Actions runner installed on VM1** (`runs-on: self-hosted`, running as a `systemd` service under a dedicated `github-runner` user in the `docker` and `mlops` groups):
+  - **Continuous Integration (`ci.yml`):** Runs `ruff` linting, `pytest` unit/contract tests, and Docker build validation (`docker/api.Dockerfile` and `docker/train.Dockerfile`) directly on VM1 using its persistent local `uv` and Docker BuildKit caches.
+  - **Training & Quality Gates (`train.yml`):** Mounts `/opt/flight-delay-mlops/data/raw` (read-only) into the training container, logs runs to local MLflow (`http://localhost:5000`), and evaluates `@challenger` vs. `@champion`.
+  - **Continuous Deployment (`deploy.yml`):** Deploys promoted `champion` models and updates the serving stack on VM2 over the internal DEI network.
+- **Why (Self-hosted runner on VM1):**
+  - **Firewall & VPN bypass via outbound polling:** The runner on VM1 initiates an outbound HTTPS connection to GitHub (`port 443`). GitHub Actions orchestrates workflows inside DEI's private network without exposing inbound ports or maintaining brittle VPN tunnels inside cloud runners.
+  - **Persistent local caching & zero cloud minute usage:** Unlike ephemeral `ubuntu-latest` VMs that redownload dependencies and Docker layers on every run, VM1 retains `~/.cache/uv` and Docker layer caches locally on disk, making CI runs faster while consuming zero GitHub Free minutes.
+  - **Data locality (zero network transfer):** The 4.5 GB raw BTS dataset (`/opt/flight-delay-mlops/data/raw`) resides on VM1's local filesystem and mounts directly into containers without network downloads.
+  - **Direct localhost access to MLflow (D-007):** Because MLflow on VM1 binds strictly to `127.0.0.1:5000` for security, running workflows on VM1 allows direct loopback communication without exposing MLflow externally.
+  - **Workload isolation (protecting VM2 serving latency):** Placing the runner on VM1 rather than VM2 guarantees that CPU/RAM spikes during CI, Docker builds, or model training never starve the live FastAPI `/classify` endpoint on VM2 during centralized evaluation rounds.
+- **Trade-off:** Since VM1 has a single runner instance, jobs execute sequentially on VM1 (mitigated via workflow `concurrency` cancellation for superseded commits) and require pruning dangling Docker layers (`docker image prune -f`) so VM1's disk does not fill up.
+- **Owner:** João (Area C)
+
