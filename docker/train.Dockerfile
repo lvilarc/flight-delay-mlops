@@ -8,10 +8,8 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /bin/uv
 
 # Install system dependencies:
 # - libgomp1: OpenMP runtime required by LightGBM on Linux
-# - git: used by tracking metadata to capture commit, branch, and author tags
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
-    git \
     && rm -rf /var/lib/apt/lists/*
 
 # Prevent Python from writing .pyc files and enable unbuffered output
@@ -33,6 +31,19 @@ COPY configs/ ./configs/
 
 # Create mount points for data and artifacts
 RUN mkdir -p /app/data /app/artifacts
+
+# Git lineage for the MLflow tags (D-006): .git is not copied in, so the build bakes in which commit
+# the code came from. Kept last so a new commit only rebuilds this layer. Build with:
+#   --build-arg GIT_COMMIT=$(git rev-parse HEAD) --build-arg GIT_BRANCH=<branch>
+#   --build-arg GIT_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true)
+# Who triggered the run is not part of the image: pass -e GITHUB_ACTOR -e GITHUB_ACTIONS at docker run,
+# so the author tag is right and tracking.py refuses to train from CI with an unknown commit.
+ARG GIT_COMMIT=""
+ARG GIT_BRANCH=""
+ARG GIT_DIRTY=""
+ENV GIT_COMMIT=$GIT_COMMIT \
+    GIT_BRANCH=$GIT_BRANCH \
+    GIT_DIRTY=$GIT_DIRTY
 
 # Default entrypoint runs the training script; CLI overrides can be passed directly as CMD arguments
 ENTRYPOINT ["python", "-m", "src.training.train"]

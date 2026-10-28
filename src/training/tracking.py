@@ -62,14 +62,39 @@ def _git(*args: str) -> str | None:
         return None
 
 
+def _git_commit() -> str:
+    """Commit of the code being run.
+
+    The training image has no .git, so its build bakes the commit into GIT_COMMIT
+    (docker/train.Dockerfile); everywhere else it comes from git.
+    """
+    return os.getenv("GIT_COMMIT") or _git("rev-parse", "HEAD") or "unknown"
+
+
 def _git_branch() -> str:
     """Current branch name.
 
-    GitHub Actions checks out a detached HEAD, so there the branch comes from its env vars
-    (GITHUB_HEAD_REF on pull requests, GITHUB_REF_NAME otherwise).
+    GIT_BRANCH comes first, baked into the training image like GIT_COMMIT. GitHub Actions checks out
+    a detached HEAD, so there the branch comes from its env vars (GITHUB_HEAD_REF on pull requests,
+    GITHUB_REF_NAME otherwise).
     """
-    return (os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME")
+    return (os.getenv("GIT_BRANCH") or os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME")
             or _git("rev-parse", "--abbrev-ref", "HEAD") or "unknown")
+
+
+def _git_dirty() -> str:
+    """Whether the run uses uncommitted code: "true", "false", or "unknown" if it cannot be told.
+
+    GIT_DIRTY comes first, baked into the training image like GIT_COMMIT. Without it or git the
+    answer is "unknown", never "false": a run must not claim clean code that nobody checked.
+    """
+    baked = os.getenv("GIT_DIRTY")
+    if baked:
+        return baked
+    status = _git("status", "--porcelain")
+    if status is None:
+        return "unknown"
+    return str(bool(status)).lower()
 
 
 def _author() -> str:
@@ -93,14 +118,19 @@ def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRu
         # Without it mlflow silently writes to ./mlruns, and the run never reaches the server
         raise RuntimeError("MLFLOW_TRACKING_URI is not set (dev: http://localhost:5000, see .env.example)")
 
-    mlflow.set_experiment(EXPERIMENT)
     tags = {
-        "git_commit": _git("rev-parse", "HEAD") or "unknown",
+        "git_commit": _git_commit(),
         "git_branch": _git_branch(),
-        "git_dirty": str(bool(_git("status", "--porcelain"))).lower(),  # uncommitted code changes
+        "git_dirty": _git_dirty(),
         "author": _author(),
         "data_version": data_version(raw_dir),
     }
+    if os.getenv("GITHUB_ACTIONS") == "true" and tags["git_commit"] == "unknown":
+        # A model registered from CI must be traceable to the code that trained it
+        raise RuntimeError("git_commit is unknown in CI: build the training image with "
+                           "--build-arg GIT_COMMIT=... (see docker/train.Dockerfile)")
+
+    mlflow.set_experiment(EXPERIMENT)
     run_name = f"{model_name}-{datetime.now():%Y%m%d-%H%M}"
     with mlflow.start_run(run_name=run_name, tags=tags) as run:
         yield run
