@@ -28,6 +28,7 @@ jobs:
 
   test:
     name: Test Suite
+    needs: lint
     runs-on: self-hosted
     steps:
       - name: Checkout repository
@@ -46,6 +47,7 @@ jobs:
 
   docker-build:
     name: Docker Build
+    needs: test
     runs-on: self-hosted
     steps:
       - name: Checkout repository
