@@ -40,3 +40,10 @@ models:
     class_weight: balanced
 
 seed: 42                           # passed to every model as random_state
+
+# How the days are split (D-008, D-009), see src/training/splits.py. With expanding or blocked each
+# fold is a nested MLflow run, and the registered model is trained again on all development days.
+split:
+  strategy: expanding              # main; blocked = comparison only; calendar = the first fixed holdout
+  n_folds: 3                       # expanding and blocked only, at least 2
+  test_ratio: 0.15                 # last share of the days, kept for promotion; calendar tests 2023 Jul-Dec

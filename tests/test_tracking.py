@@ -52,8 +52,9 @@ def test_full_run_follows_d006(store, model_and_data):
     """A full run logs the D-006 params, metrics, tags and artifacts, and registers a loadable challenger."""
     model, X = model_and_data
     with tracking.start_run("logreg", store) as run:
-        tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "calendar",
-                            ("2022-01-01", "2022-12-31"), ("2023-01-01", "2023-06-30"))
+        tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "calendar", 1,
+                            ("2022-01-01", "2022-12-31"), ("2023-01-01", "2023-06-30"),
+                            ("2023-07-01", "2023-12-31"))
         tracking.log_metrics(all_metrics())
         tracking.log_confusion_matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
         version = tracking.log_model(model, X.head(2))
@@ -66,6 +67,8 @@ def test_full_run_follows_d006(store, model_and_data):
     assert logged.data.params["seed"] == "42"
     assert logged.data.params["split_strategy"] == "calendar"
     assert logged.data.params["val_end"] == "2023-06-30"
+    assert logged.data.params["n_folds"] == "1"
+    assert logged.data.params["test_start"] == "2023-07-01"
     assert set(tracking.REQUIRED_METRICS) <= set(logged.data.metrics)
     for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
         assert tag in logged.data.tags
@@ -78,6 +81,28 @@ def test_full_run_follows_d006(store, model_and_data):
     assert alias.version == version
     loaded = mlflow.pyfunc.load_model(f"models:/{tracking.REGISTERED_MODEL}@{tracking.CHALLENGER_ALIAS}")
     assert list(loaded.predict(X)) == list(model.predict(X))
+
+
+def test_fold_run_is_nested_with_the_parent_tags(store):
+    """A fold run sits under the parent, is named fold-<n>, logs its dates and keeps the D-006 tags."""
+    with (tracking.start_run("lgbm", store) as parent,
+          tracking.start_fold_run(2, ("2022-01-01", "2022-06-04"), ("2022-06-05", "2022-11-06")) as fold):
+        tracking.log_metrics(all_metrics())
+
+    logged = mlflow.MlflowClient().get_run(fold.info.run_id)
+    assert logged.info.run_name == "fold-2"
+    assert logged.data.tags["mlflow.parentRunId"] == parent.info.run_id
+    assert logged.data.params["fold"] == "2"
+    assert logged.data.params["val_end"] == "2022-11-06"
+    for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
+        assert tag in logged.data.tags
+
+
+def test_fold_run_needs_a_parent():
+    """A fold outside a training run would be a loose run, so it is refused."""
+    with pytest.raises(RuntimeError, match="inside start_run"), \
+            tracking.start_fold_run(1, ("2022-01-01", "2022-01-31"), ("2022-02-01", "2022-02-28")):
+        pass
 
 
 def test_log_config_saves_the_config_after_overrides(store):
