@@ -1,10 +1,10 @@
-# Multi-stage production container for the FastAPI flight delay prediction service.
+# Production container for the FastAPI flight delay prediction service.
 # Builds using Astral's uv for fast, reproducible dependency resolution.
 
 FROM python:3.12-slim AS base
 
 # Install uv binary from the official image
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /bin/uv
 
 # Prevent Python from writing .pyc files and enable unbuffered logging
 ENV PYTHONDONTWRITEBYTECODE=1 \

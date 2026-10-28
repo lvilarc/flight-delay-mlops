@@ -1,10 +1,10 @@
-# Multi-stage/reproducible container for the model training pipeline.
+# Reproducible container for the model training pipeline.
 # Installs the 'train' dependency group (LightGBM, scikit-learn, MLflow, PyYAML).
 
 FROM python:3.12-slim AS base
 
 # Install uv binary from official image
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /bin/uv
 
 # Install system dependencies:
 # - libgomp1: OpenMP runtime required by LightGBM on Linux
