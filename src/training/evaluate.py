@@ -39,3 +39,18 @@ def classification_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
 def confusion(y_true: Any, y_pred: Any) -> list[list[int]]:
     """Confusion matrix with rows = true class and columns = predicted class, in CLASSES order."""
     return confusion_matrix(y_true, y_pred, labels=CLASSES).tolist()
+
+
+def mean_over_folds(fold_metrics: list[dict[str, float]]) -> dict[str, float]:
+    """Each metric averaged over the folds, plus macro_f1_std (how much the folds disagree).
+
+    The mean keeps the same names, so a cross-validated run compares with a calendar run on the
+    same macro_f1 column in MLflow.
+    """
+    means = {name: float(np.mean([m[name] for m in fold_metrics])) for name in fold_metrics[0]}
+    return {**means, "macro_f1_std": float(np.std([m["macro_f1"] for m in fold_metrics]))}
+
+
+def sum_confusions(matrices: list[list[list[int]]]) -> list[list[int]]:
+    """The fold confusion matrices added up: every validation flight of every fold, once."""
+    return np.sum(matrices, axis=0).tolist()

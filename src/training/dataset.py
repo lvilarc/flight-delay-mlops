@@ -1,11 +1,10 @@
-"""Load the flight data for training, already split into train / validation / test.
+"""Load the flight data for training: the days of a period, from the monthly CSVs.
 
-First version of the data loading, only for the first training tests. The split is a simple
-calendar split (train = 2022, validation = 2023 Jan-Jun, test = 2023 Jul-Dec) and is not final:
-it will be replaced once the data pipeline and the split decision (D-008) are settled.
+Which days are train, validation and test comes from src/training/splits.py. train.py loads the
+plan's development period once and cuts each fold out of it with rows_in.
 
 Rows follow configs/allowed_columns.yaml: cancelled, diverted and rows without ARR_DELAY are
-dropped. The target comes from src/training/labels.py, which stays when this module is replaced.
+dropped. The target comes from src/training/labels.py.
 """
 
 from collections.abc import Hashable
@@ -17,16 +16,10 @@ import yaml
 
 from src.training.labels import delay_class
 from src.training.paths import PROJECT_ROOT
+from src.training.splits import Period
 
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 COLUMNS_FILE = PROJECT_ROOT / "configs" / "allowed_columns.yaml"
-
-SPLIT_STRATEGY = "calendar"
-SPLITS = {                                  # inclusive months, one CSV per month
-    "train": ("2022-01", "2022-12"),
-    "validation": ("2023-01", "2023-06"),
-    "test": ("2023-07", "2023-12"),
-}
 
 DATE_FORMAT = "%m/%d/%Y %I:%M:%S %p"        # FL_DATE in the CSVs: "1/1/2022 12:00:00 AM"
 
@@ -44,16 +37,22 @@ def feature_groups(features: list[str]) -> dict[str, list[str]]:
     return {group: [col for col in features if col in cols] for group, cols in allowed.items()}
 
 
-def split_files(split: str, raw_dir: Path = RAW_DIR) -> list[Path]:
-    """The monthly CSVs (ontime_YYYY_MM.csv) that make up one split. Fails if a month is missing."""
-    if split not in SPLITS:
-        raise ValueError(f"Unknown split {split!r}, expected one of {list(SPLITS)}")
-    start, end = SPLITS[split]
-    months = pd.period_range(start, end, freq="M")
+def available_days(raw_dir: Path = RAW_DIR) -> Period:
+    """First day of the first monthly CSV and last day of the last one: the days the plan can use."""
+    months = sorted(pd.Period(f.stem.removeprefix("ontime_").replace("_", "-"), freq="M")
+                    for f in raw_dir.glob("ontime_*.csv"))
+    if not months:
+        raise FileNotFoundError(f"No raw files (ontime_YYYY_MM.csv) in {raw_dir}")
+    return months[0].start_time.date(), months[-1].end_time.date()
+
+
+def month_files(period: Period, raw_dir: Path = RAW_DIR) -> list[Path]:
+    """The monthly CSVs (ontime_YYYY_MM.csv) that cover a period. Fails if a month is missing."""
+    months = pd.period_range(period[0], period[1], freq="M")
     files = [raw_dir / f"ontime_{m.year}_{m.month:02d}.csv" for m in months]
     missing = [f.name for f in files if not f.exists()]
     if missing:
-        raise FileNotFoundError(f"Missing raw files for the {split} split in {raw_dir}: {missing}")
+        raise FileNotFoundError(f"Missing raw files for {period[0]}..{period[1]} in {raw_dir}: {missing}")
     return files
 
 
@@ -75,10 +74,17 @@ def _load_month(path: Path, features: list[str], categorical: list[str]) -> pd.D
     return month.filter(items=[*features, "FL_DATE", "target"])
 
 
-def load_split(split: str, features: list[str], raw_dir: Path = RAW_DIR) -> pd.DataFrame:
-    """Load one split with the given features, plus FL_DATE (for the split's dates) and target."""
+def load_period(period: Period, features: list[str], raw_dir: Path = RAW_DIR) -> pd.DataFrame:
+    """Load the flights of a period with the given features, plus FL_DATE and target.
+
+    Rows are sorted by FL_DATE, so rows_in can cut a fold out of the result by position.
+    """
     categorical = feature_groups(features)["categorical"]
-    parts = [_load_month(path, features, categorical) for path in split_files(split, raw_dir)]
+    start, end = pd.Timestamp(period[0]), pd.Timestamp(period[1])
+    parts = []
+    for path in month_files(period, raw_dir):
+        month = _load_month(path, features, categorical)
+        parts.append(month.loc[month.FL_DATE.between(start, end)].sort_values("FL_DATE", kind="stable"))
 
     # Each month has its own category list; align them so concat keeps the compact category type
     for col in categorical:
@@ -87,3 +93,14 @@ def load_split(split: str, features: list[str], raw_dir: Path = RAW_DIR) -> pd.D
             part[col] = part[col].cat.set_categories(categories)
 
     return pd.concat(parts, ignore_index=True)
+
+
+def rows_in(df: pd.DataFrame, period: Period) -> pd.DataFrame:
+    """The rows of `df` (sorted by FL_DATE, as load_period returns it) whose day is in the period.
+
+    A positional slice instead of a boolean mask: the slice shares memory with `df` instead of
+    copying it, which matters with the whole development period loaded and overlapping folds.
+    """
+    first = df.FL_DATE.searchsorted(pd.Timestamp(period[0]))
+    stop = df.FL_DATE.searchsorted(pd.Timestamp(period[1]) + pd.Timedelta(days=1))
+    return df.iloc[first:stop]

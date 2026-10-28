@@ -8,10 +8,13 @@ Usage from train.py:
     name = cfg["model"]
     with tracking.start_run(name, raw_dir):
         tracking.log_params(name, cfg["models"][name], cfg["seed"], cfg["features"],
-                            strategy, train_period, val_period)
+                            strategy, n_folds, train_period, val_period, test_period)
         tracking.log_config(cfg)            # the config after overrides, not the file on disk
-        ...
-        tracking.log_metrics(metrics)
+        for number, fold in enumerate(folds, start=1):  # only with several folds (expanding, blocked)
+            with tracking.start_fold_run(number, fold.train, fold.validation):
+                tracking.log_metrics(fold_metrics)
+                tracking.log_confusion_matrix(fold_matrix)
+        tracking.log_metrics(metrics)       # with folds: the mean over them
         tracking.log_confusion_matrix(matrix)
         tracking.log_model(pipeline, example, spec.skops_trusted_types)
 """
@@ -103,18 +106,46 @@ def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRu
         yield run
 
 
+@contextmanager
+def start_fold_run(
+    number: int, train_period: tuple[Any, Any], val_period: tuple[Any, Any]
+) -> Generator[mlflow.ActiveRun, None, None]:
+    """Open fold-<number> as a run nested under the active run, with its dates and the parent's D-006 tags.
+
+    A fold logs the same metrics and confusion matrix as a single-split run, so one fold can be
+    inspected like any run. Its model is not logged: folds only measure the config.
+    """
+    parent = mlflow.active_run()
+    if parent is None:
+        raise RuntimeError("start_fold_run must be called inside start_run")
+    # Copy the git/author/data tags; mlflow.* are MLflow's own (run name, parent id) and set per run
+    tags = {k: v for k, v in MlflowClient().get_run(parent.info.run_id).data.tags.items()
+            if not k.startswith("mlflow.")}
+    with mlflow.start_run(run_name=f"fold-{number}", nested=True, tags=tags) as run:
+        mlflow.log_params({
+            "fold": number,
+            "train_start": str(train_period[0]), "train_end": str(train_period[1]),
+            "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+        })
+        yield run
+
+
 def log_params(
     model_name: str,
     model_params: Mapping[str, Any],
     seed: int,
     features: Sequence[str],
     split_strategy: str,
+    n_folds: int,
     train_period: tuple[Any, Any],
     val_period: tuple[Any, Any],
+    test_period: tuple[Any, Any],
 ) -> None:
-    """The chosen model and only its own hyperparameters, the seed, the features and each split's date range.
+    """The chosen model and only its own hyperparameters, the seed, the features and the split's date ranges.
 
-    The blocks of models that were not trained are left out; the full config is attached by log_config.
+    train_* is what the registered model was trained on; val_* spans every fold's validation days;
+    test_* is held out for promotion. The blocks of models that were not trained are left out; the
+    full config is attached by log_config.
     """
     mlflow.log_params({
         "model": model_name,
@@ -122,8 +153,10 @@ def log_params(
         "seed": seed,
         "features": ",".join(features),
         "split_strategy": split_strategy,
+        "n_folds": n_folds,
         "train_start": str(train_period[0]), "train_end": str(train_period[1]),
         "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+        "test_start": str(test_period[0]), "test_end": str(test_period[1]),
     })
 
 
