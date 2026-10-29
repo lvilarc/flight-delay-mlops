@@ -32,14 +32,23 @@ models:
   logreg:                          # simplest real model: sklearn LogisticRegression
     C: 1.0
     max_iter: 1000
-    class_weight: balanced
   lgbm:                            # lightgbm LGBMClassifier
     n_estimators: 500
     learning_rate: 0.05
     num_leaves: 63
-    class_weight: balanced
+# No class_weight: the costs live in `decision` (D-011). To compare with the old runs:
+#   models.lgbm.class_weight=balanced decision.rule=argmax
 
 seed: 42                           # passed to every model as random_state
+
+# How probabilities become one predicted class (D-011), see src/training/decision.py.
+# expected_cost is always scored with this matrix, whatever the rule, so runs stay comparable.
+decision:
+  rule: min_cost                   # min_cost (Bayes decision); argmax = most probable class, for comparison
+  cost:                            # rows = predicted, columns = true: on_time, moderate_delay, severe_delay
+    - [0, 1, 2]                    # predicted on_time:        a missed delay costs 1, a missed severe 2
+    - [3, 0, 1]                    # predicted moderate_delay: a false alarm costs 3
+    - [4, 1, 0]                    # predicted severe_delay:   a false alarm costs 4
 
 # How the days are split (D-008, D-009), see src/training/splits.py. With expanding or blocked each
 # fold is a nested MLflow run, and the registered model is trained again on all development days.

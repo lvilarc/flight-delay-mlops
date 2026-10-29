@@ -9,6 +9,7 @@ Usage from train.py:
     with tracking.start_run(name, raw_dir):
         tracking.log_params(name, cfg["models"][name], cfg["seed"], cfg["features"],
                             strategy, n_folds, train_period, val_period, test_period)
+        tracking.log_decision(cfg["decision"])
         tracking.log_config(cfg)            # the config after overrides, not the file on disk
         for number, fold in enumerate(folds, start=1):  # only with several folds (expanding, blocked)
             with tracking.start_fold_run(number, fold.train, fold.validation):
@@ -43,6 +44,8 @@ REGISTERED_MODEL = "flight-delay"
 CHALLENGER_ALIAS = "challenger"     # promotion to "champion" is a separate, deliberate step
 
 REQUIRED_METRICS = [
+    "expected_cost",                # D-011
+    "log_loss",
     "macro_f1",
     "accuracy",
     *(f"{metric}_{cls}" for metric in ("precision", "recall", "f1") for cls in CLASSES),
@@ -188,6 +191,14 @@ def log_params(
         "val_start": str(val_period[0]), "val_end": str(val_period[1]),
         "test_start": str(test_period[0]), "test_end": str(test_period[1]),
     })
+
+
+def log_decision(decision: Mapping[str, Any]) -> None:
+    """The decision rule and the cost matrix (D-011), as params decision_rule and decision_cost.
+
+    The matrix is one string, rows in CLASSES order, e.g. [[0, 1, 2], [3, 0, 1], [4, 1, 0]].
+    """
+    mlflow.log_params({"decision_rule": decision["rule"], "decision_cost": str(decision["cost"])})
 
 
 def log_config(config: Mapping[str, Any]) -> None:
