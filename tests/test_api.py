@@ -10,8 +10,13 @@ Verifies requirements from Section 3B of the assignment:
 - Meaningful HTTP 422 error responses for invalid or malformed requests
 """
 
+from pathlib import Path
+
+import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
+from src.api import model as api_model
 from src.api.main import app
 
 client = TestClient(app)
@@ -162,3 +167,155 @@ def test_classify_empty_instances_returns_422():
     """An empty instances array must fail validation with HTTP 422."""
     response = client.post("/classify", json={"instances": []})
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------- MLflow serving integration
+
+
+@pytest.fixture
+def isolated_mlflow_registry(tmp_path, monkeypatch):
+    """Registers a trained LightGBM pipeline as v1 (@challenger) in an isolated SQLite MLflow store."""
+    mlflow = pytest.importorskip("mlflow")
+    pytest.importorskip("lightgbm")
+    from src.training import dataset, tracking, train
+    from src.training.models import build_pipeline, fit_params, get_spec
+
+    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
+    monkeypatch.delenv("MODEL_URI", raising=False)
+    monkeypatch.delenv("MODEL_ALIAS", raising=False)
+    monkeypatch.setenv("MODEL_PATH", str(tmp_path / "no_local_model"))
+    mlflow.set_tracking_uri(tracking_uri)
+
+    features = [
+        "CRS_DEP_TIME",
+        "CRS_ARR_TIME",
+        "CRS_ELAPSED_TIME",
+        "DISTANCE",
+        "OP_UNIQUE_CARRIER",
+        "ORIGIN",
+        "DEST",
+        "ORIGIN_STATE_ABR",
+        "DEST_STATE_ABR",
+        "MONTH",
+        "DAY_OF_WEEK",
+        "DAY_OF_MONTH",
+    ]
+    groups = dataset.feature_groups(features)
+    X = pd.DataFrame({
+        "CRS_DEP_TIME": pd.Series([800, 1200, 1800, 2200, 700, 1600], dtype="int16"),
+        "CRS_ARR_TIME": pd.Series([1000, 1400, 2000, 2350, 900, 1800], dtype="int16"),
+        "CRS_ELAPSED_TIME": pd.Series([120, 120, 120, 110, 120, 120], dtype="float32"),
+        "DISTANCE": pd.Series([500, 800, 1000, 1500, 450, 700], dtype="float32"),
+        "OP_UNIQUE_CARRIER": pd.Categorical(["AA", "DL", "UA", "AA", "DL", "UA"]),
+        "ORIGIN": pd.Categorical(["DFW", "ATL", "ORD", "DFW", "ATL", "ORD"]),
+        "DEST": pd.Categorical(["ORD", "DFW", "ATL", "ATL", "ORD", "DFW"]),
+        "ORIGIN_STATE_ABR": pd.Categorical(["TX", "GA", "IL", "TX", "GA", "IL"]),
+        "DEST_STATE_ABR": pd.Categorical(["IL", "TX", "GA", "GA", "IL", "TX"]),
+        "MONTH": pd.Series([5, 6, 7, 8, 9, 10], dtype="int16"),
+        "DAY_OF_WEEK": pd.Series([1, 2, 3, 4, 5, 6], dtype="int16"),
+        "DAY_OF_MONTH": pd.Series([10, 11, 12, 13, 14, 15], dtype="int16"),
+    })
+    y = pd.Series([
+        "on_time",
+        "moderate_delay",
+        "severe_delay",
+        "severe_delay",
+        "on_time",
+        "moderate_delay",
+    ])
+    pipeline = build_pipeline("lgbm", {"n_estimators": 5, "min_child_samples": 1}, 42, groups)
+    pipeline.fit(X, y, **fit_params("lgbm", groups))
+
+    with mlflow.start_run() as run:
+        version = tracking.log_model(
+            pipeline,
+            train.input_example(X),
+            get_spec("lgbm").skops_trusted_types,
+        )
+
+    yield mlflow, tracking_uri, str(version), run.info.run_id
+
+    # Restore global singleton predictor to offline heuristic state after test
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MODEL_ALIAS", raising=False)
+    monkeypatch.delenv("MODEL_URI", raising=False)
+    monkeypatch.delenv("MODEL_PATH", raising=False)
+    api_model.predictor.reload()
+
+
+def test_api_falls_back_to_heuristic_when_champion_alias_missing(isolated_mlflow_registry):
+    """If @champion has not been promoted yet, the API falls back cleanly instead of crashing."""
+    api_model.predictor.reload()
+
+    health = client.get("/health").json()
+    assert health["status"] == "healthy"
+    assert health["model_loaded"] is False
+    assert health["model_source"] == "heuristic"
+    assert health["model_version"] is None
+
+
+def test_api_serves_mlflow_registry_model_by_alias(isolated_mlflow_registry, monkeypatch):
+    """Staging (MODEL_ALIAS=challenger) and Production (MODEL_ALIAS=champion) load and serve from MLflow."""
+    mlflow, _, expected_version, expected_run_id = isolated_mlflow_registry
+
+    # Staging mode: load @challenger directly
+    monkeypatch.setenv("MODEL_ALIAS", "challenger")
+    api_model.predictor.reload()
+
+    health = client.get("/health").json()
+    assert health["model_loaded"] is True
+    assert health["model_source"] == "models:/flight-delay@challenger"
+    assert health["model_version"] == expected_version
+    assert health["run_id"] == expected_run_id
+
+    # Promote to @champion and verify Production default alias
+    mlflow.MlflowClient().set_registered_model_alias("flight-delay", "champion", expected_version)
+    monkeypatch.delenv("MODEL_ALIAS")
+    api_model.predictor.reload()
+
+    prod_health = client.get("/health").json()
+    assert prod_health["model_loaded"] is True
+    assert prod_health["model_source"] == "models:/flight-delay@champion"
+    assert prod_health["model_version"] == expected_version
+
+    # Predict batch including unseen airport/carrier and omitted optional state abbreviations
+    flight_no_states = {
+        k: v
+        for k, v in VALID_FLIGHT.items()
+        if k not in ("ORIGIN_STATE_ABR", "DEST_STATE_ABR")
+    }
+    unseen_flight = {**VALID_FLIGHT, "OP_UNIQUE_CARRIER": "ZZ", "ORIGIN": "BOS"}
+    resp = client.post("/classify", json={"instances": [VALID_FLIGHT, flight_no_states, unseen_flight]})
+    assert resp.status_code == 200
+    preds = resp.json()["classifications"]
+    assert len(preds) == 3
+    assert all(p in VALID_CATEGORIES for p in preds)
+
+
+def test_api_serves_exported_local_mlflow_directory(isolated_mlflow_registry, tmp_path, monkeypatch):
+    """When VM2/VM3 mount an exported MLflow artifact folder without network access to VM1, serving works."""
+    mlflow, _, expected_version, expected_run_id = isolated_mlflow_registry
+
+    export_dir = tmp_path / "exported_model"
+    downloaded = mlflow.artifacts.download_artifacts(
+        artifact_uri="models:/flight-delay@challenger",
+        dst_path=str(export_dir),
+    )
+    (Path(downloaded) / ".model_version").write_text(expected_version)
+
+    # Disconnect from MLflow server completely and load purely from local MODEL_PATH
+    monkeypatch.delenv("MLFLOW_TRACKING_URI")
+    monkeypatch.setenv("MODEL_PATH", downloaded)
+    api_model.predictor.reload()
+
+    health = client.get("/health").json()
+    assert health["model_loaded"] is True
+    assert health["model_source"] == downloaded
+    assert health["model_version"] == expected_version
+    assert health["run_id"] == expected_run_id
+
+    resp = client.post("/classify", json={"instances": [VALID_FLIGHT]})
+    assert resp.status_code == 200
+    assert resp.json()["classifications"][0] in VALID_CATEGORIES

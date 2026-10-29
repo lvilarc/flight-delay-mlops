@@ -12,38 +12,163 @@ logger = logging.getLogger(__name__)
 # Valid delay categories defined in the assignment
 CLASSES: list[DelayCategory] = ["on_time", "moderate_delay", "severe_delay"]
 
+DEFAULT_MODEL_NAME = "flight-delay"
+DEFAULT_MODEL_ALIAS = "champion"
+DEFAULT_MODEL_PATH = "artifacts/model"
+LEGACY_JOBLIB_PATH = "artifacts/model.joblib"
+
+INT_COLUMNS = ("CRS_DEP_TIME", "CRS_ARR_TIME", "MONTH", "DAY_OF_WEEK", "DAY_OF_MONTH")
+FLOAT_COLUMNS = ("CRS_ELAPSED_TIME", "DISTANCE")
+
 
 class FlightDelayPredictor:
     """Model loader and predictor for flight arrival delay severity.
 
-    Supports loading scikit-learn / joblib pipelines or MLflow pyfunc models.
-    Falls back to a domain-informed baseline heuristic if no model artifact is mounted,
-    enabling full API development and CI testing before model training is complete.
+    Loading precedence:
+    1. Explicit `MODEL_URI` or MLflow Model Registry (`MLFLOW_TRACKING_URI` +
+       `models:/<MODEL_NAME>@<MODEL_ALIAS>`, defaulting to `flight-delay@champion`).
+    2. Exported local MLflow model directory at `MODEL_PATH` (containing `MLmodel`).
+    3. Local serialized `.joblib` pipeline at `MODEL_PATH` or `artifacts/model.joblib`.
+    4. Domain-informed baseline heuristic fallback (for offline development and unit tests).
     """
 
-    def __init__(self, model_path: str | None = None):
-        self.model_path = model_path or os.getenv("MODEL_PATH", "artifacts/model.joblib")
+    def __init__(
+        self,
+        model_path: str | None = None,
+        *,
+        model_uri: str | None = None,
+        tracking_uri: str | None = None,
+        model_name: str | None = None,
+        model_alias: str | None = None,
+    ):
+        self.model_uri = model_uri if model_uri is not None else os.getenv("MODEL_URI")
+        self.tracking_uri = (
+            tracking_uri if tracking_uri is not None else os.getenv("MLFLOW_TRACKING_URI")
+        )
+        self.model_name = model_name or os.getenv("MODEL_NAME", DEFAULT_MODEL_NAME)
+        self.model_alias = model_alias or os.getenv("MODEL_ALIAS", DEFAULT_MODEL_ALIAS)
+        self.model_path = model_path or os.getenv("MODEL_PATH", DEFAULT_MODEL_PATH)
+
         self.model: Any = None
+        self.model_source: str = "heuristic"
+        self.model_version: str | None = None
+        self.run_id: str | None = None
         self._load_model()
 
+    def reload(self) -> None:
+        """Re-reads environment settings and reloads the model."""
+        self.model_uri = os.getenv("MODEL_URI")
+        self.tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
+        self.model_name = os.getenv("MODEL_NAME", DEFAULT_MODEL_NAME)
+        self.model_alias = os.getenv("MODEL_ALIAS", DEFAULT_MODEL_ALIAS)
+        self.model_path = os.getenv("MODEL_PATH", DEFAULT_MODEL_PATH)
+        self._load_model()
+
+    def _reset_metadata(self) -> None:
+        self.model = None
+        self.model_source = "heuristic"
+        self.model_version = None
+        self.run_id = None
+
     def _load_model(self) -> None:
-        path = Path(self.model_path)
-        if not path.exists():
-            logger.warning(
-                f"No model artifact found at {self.model_path}. "
-                "Using domain-informed baseline heuristic."
-            )
-            self.model = None
+        self._reset_metadata()
+
+        # 1. Live MLflow Registry or explicit MODEL_URI
+        target_uri = self.model_uri or (
+            f"models:/{self.model_name}@{self.model_alias}" if self.tracking_uri else None
+        )
+        if target_uri and self._try_load_mlflow_uri(target_uri):
             return
 
+        # 2. Local exported MLflow model directory (contains MLmodel file)
+        local_path = Path(self.model_path)
+        if (local_path / "MLmodel").is_file() and self._try_load_mlflow_dir(local_path):
+            return
+
+        # 3. Local joblib artifact fallback
+        for candidate in (local_path, Path(LEGACY_JOBLIB_PATH)):
+            if candidate.is_file() and self._try_load_joblib(candidate):
+                return
+
+        logger.warning(
+            "No MLflow or local model artifact available "
+            f"(uri={target_uri!r}, path={self.model_path!r}). "
+            "Using domain-informed baseline heuristic."
+        )
+
+    def _try_load_mlflow_uri(self, uri: str) -> bool:
+        try:
+            import mlflow
+            from mlflow import MlflowClient
+
+            if self.tracking_uri:
+                mlflow.set_tracking_uri(self.tracking_uri)
+
+            version: str | None = None
+            run_id: str | None = None
+            if uri.startswith("models:/"):
+                spec = uri.removeprefix("models:/")
+                client = MlflowClient()
+                if "@" in spec:
+                    name, alias = spec.split("@", 1)
+                    mv = client.get_model_version_by_alias(name, alias)
+                    version, run_id = str(mv.version), mv.run_id
+                elif "/" in spec:
+                    name, ver = spec.split("/", 1)
+                    mv = client.get_model_version(name, ver)
+                    version, run_id = str(mv.version), mv.run_id
+
+            loaded = mlflow.pyfunc.load_model(uri)
+            if run_id is None:
+                run_id = getattr(getattr(loaded, "metadata", None), "run_id", None)
+
+            self.model = loaded
+            self.model_source = uri
+            self.model_version = version
+            self.run_id = run_id
+            logger.info(
+                f"Loaded MLflow model from {uri} (version={version!r}, run_id={run_id!r})"
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not load MLflow model from {uri!r}: {e}")
+            return False
+
+    def _try_load_mlflow_dir(self, path: Path) -> bool:
+        try:
+            import mlflow
+
+            loaded = mlflow.pyfunc.load_model(str(path))
+            version_file = path / ".model_version"
+            version = (
+                version_file.read_text().strip() or None if version_file.is_file() else None
+            )
+            run_id = getattr(getattr(loaded, "metadata", None), "run_id", None)
+
+            self.model = loaded
+            self.model_source = str(path)
+            self.model_version = version
+            self.run_id = run_id
+            logger.info(
+                f"Loaded local MLflow model artifact from {path} "
+                f"(version={version!r}, run_id={run_id!r})"
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Failed to load local MLflow artifact from {path}: {e}")
+            return False
+
+    def _try_load_joblib(self, path: Path) -> bool:
         try:
             import joblib
 
             self.model = joblib.load(path)
-            logger.info(f"Loaded model artifact from {self.model_path}")
+            self.model_source = str(path)
+            logger.info(f"Loaded joblib model artifact from {path}")
+            return True
         except Exception as e:  # noqa: BLE001
-            logger.error(f"Failed to load model from {self.model_path}: {e}")
-            self.model = None
+            logger.error(f"Failed to load joblib model from {path}: {e}")
+            return False
 
     def is_loaded(self) -> bool:
         """Returns True if a real serialized model artifact is loaded."""
@@ -54,10 +179,9 @@ class FlightDelayPredictor:
         if not instances:
             return []
 
-        # If a trained model is loaded, predict with it
         if self.model is not None:
             try:
-                df = pd.DataFrame([inst.model_dump() for inst in instances])
+                df = self._instances_to_dataframe(instances)
                 raw_preds = self.model.predict(df)
                 return [self._normalize_prediction(p) for p in raw_preds]
             except Exception as e:  # noqa: BLE001
@@ -67,6 +191,18 @@ class FlightDelayPredictor:
 
         # Baseline heuristic fallback based on EDA insights (time-of-day delay accumulation)
         return [self._baseline_predict(inst) for inst in instances]
+
+    @staticmethod
+    def _instances_to_dataframe(instances: list[FlightInstance]) -> pd.DataFrame:
+        """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures."""
+        df = pd.DataFrame([inst.model_dump(exclude={"FL_DATE"}) for inst in instances])
+        for col in INT_COLUMNS:
+            if col in df.columns:
+                df[col] = df[col].astype("int64")
+        for col in FLOAT_COLUMNS:
+            if col in df.columns:
+                df[col] = df[col].astype("float64")
+        return df
 
     @staticmethod
     def _baseline_predict(instance: FlightInstance) -> DelayCategory:

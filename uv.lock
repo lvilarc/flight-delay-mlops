@@ -809,7 +809,10 @@ notebook = [
 ]
 serve = [
     { name = "fastapi" },
+    { name = "lightgbm" },
+    { name = "mlflow" },
     { name = "pydantic" },
+    { name = "scikit-learn" },
     { name = "uvicorn" },
 ]
 train = [
@@ -837,7 +840,10 @@ notebook = [
 ]
 serve = [
     { name = "fastapi", specifier = ">=0.110" },
+    { name = "lightgbm", specifier = ">=4.5" },
+    { name = "mlflow", specifier = "==3.16.1" },
     { name = "pydantic", specifier = ">=2.6" },
+    { name = "scikit-learn", specifier = ">=1.5" },
     { name = "uvicorn", specifier = ">=0.28" },
 ]
 train = [
