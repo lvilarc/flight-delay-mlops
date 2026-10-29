@@ -133,3 +133,45 @@ def test_data_version_changes_with_files(tmp_path):
     first = tracking.data_version(tmp_path)
     (tmp_path / "ontime_2022_02.csv").write_text("b")
     assert tracking.data_version(tmp_path) != first
+
+
+@pytest.fixture
+def no_git(monkeypatch):
+    """No git and no lineage env vars, as in a training image built without the build args."""
+    monkeypatch.setattr(tracking, "_git", lambda *args: None)
+    for var in ("GIT_COMMIT", "GIT_BRANCH", "GIT_DIRTY", "GITHUB_HEAD_REF", "GITHUB_REF_NAME", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_baked_lineage_wins_over_git(monkeypatch):
+    """The GIT_* values baked into the training image are used before asking git."""
+    monkeypatch.setattr(tracking, "_git", lambda *args: "from-git")
+    monkeypatch.setenv("GIT_COMMIT", "abc123")
+    monkeypatch.setenv("GIT_BRANCH", "main")
+    monkeypatch.setenv("GIT_DIRTY", "false")
+    assert tracking._git_commit() == "abc123"
+    assert tracking._git_branch() == "main"
+    assert tracking._git_dirty() == "false"
+
+
+def test_lineage_without_git_is_unknown(no_git):
+    """Without git or the baked values the tags say unknown; git_dirty never claims clean code."""
+    assert tracking._git_commit() == "unknown"
+    assert tracking._git_branch() == "unknown"
+    assert tracking._git_dirty() == "unknown"
+
+
+def test_git_dirty_from_git(monkeypatch):
+    """With git, git_dirty is true when there are uncommitted changes and false when there are none."""
+    monkeypatch.delenv("GIT_DIRTY", raising=False)
+    monkeypatch.setattr(tracking, "_git", lambda *args: " M src/training/train.py")
+    assert tracking._git_dirty() == "true"
+    monkeypatch.setattr(tracking, "_git", lambda *args: "")
+    assert tracking._git_dirty() == "false"
+
+
+def test_ci_refuses_unknown_commit(store, no_git, monkeypatch):
+    """In CI a run with an unknown commit refuses to start, so no untraceable model gets registered."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(RuntimeError, match="git_commit is unknown"), tracking.start_run("lgbm", store):
+        pass

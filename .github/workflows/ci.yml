@@ -57,7 +57,14 @@ jobs:
         run: docker build -f docker/api.Dockerfile -t flight-api:ci .
 
       - name: Build Training Docker container
-        run: docker build -f docker/train.Dockerfile -t flight-train:ci .
+        env:
+          GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          docker build -f docker/train.Dockerfile -t flight-train:ci \
+            --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+            --build-arg GIT_BRANCH="$GIT_BRANCH" \
+            --build-arg GIT_DIRTY="$(test -z "$(git status --porcelain)" && echo false || echo true)" \
+            .
 
       - name: Prune dangling Docker build layers
         run: docker image prune -f
