@@ -8,10 +8,13 @@ Usage from train.py:
     name = cfg["model"]
     with tracking.start_run(name, raw_dir):
         tracking.log_params(name, cfg["models"][name], cfg["seed"], cfg["features"],
-                            strategy, train_period, val_period)
+                            strategy, n_folds, train_period, val_period, test_period)
         tracking.log_config(cfg)            # the config after overrides, not the file on disk
-        ...
-        tracking.log_metrics(metrics)
+        for number, fold in enumerate(folds, start=1):  # only with several folds (expanding, blocked)
+            with tracking.start_fold_run(number, fold.train, fold.validation):
+                tracking.log_metrics(fold_metrics)
+                tracking.log_confusion_matrix(fold_matrix)
+        tracking.log_metrics(metrics)       # with folds: the mean over them
         tracking.log_confusion_matrix(matrix)
         tracking.log_model(pipeline, example, spec.skops_trusted_types)
 """
@@ -59,14 +62,39 @@ def _git(*args: str) -> str | None:
         return None
 
 
+def _git_commit() -> str:
+    """Commit of the code being run.
+
+    The training image has no .git, so its build bakes the commit into GIT_COMMIT
+    (docker/train.Dockerfile); everywhere else it comes from git.
+    """
+    return os.getenv("GIT_COMMIT") or _git("rev-parse", "HEAD") or "unknown"
+
+
 def _git_branch() -> str:
     """Current branch name.
 
-    GitHub Actions checks out a detached HEAD, so there the branch comes from its env vars
-    (GITHUB_HEAD_REF on pull requests, GITHUB_REF_NAME otherwise).
+    GIT_BRANCH comes first, baked into the training image like GIT_COMMIT. GitHub Actions checks out
+    a detached HEAD, so there the branch comes from its env vars (GITHUB_HEAD_REF on pull requests,
+    GITHUB_REF_NAME otherwise).
     """
-    return (os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME")
+    return (os.getenv("GIT_BRANCH") or os.getenv("GITHUB_HEAD_REF") or os.getenv("GITHUB_REF_NAME")
             or _git("rev-parse", "--abbrev-ref", "HEAD") or "unknown")
+
+
+def _git_dirty() -> str:
+    """Whether the run uses uncommitted code: "true", "false", or "unknown" if it cannot be told.
+
+    GIT_DIRTY comes first, baked into the training image like GIT_COMMIT. Without it or git the
+    answer is "unknown", never "false": a run must not claim clean code that nobody checked.
+    """
+    baked = os.getenv("GIT_DIRTY")
+    if baked:
+        return baked
+    status = _git("status", "--porcelain")
+    if status is None:
+        return "unknown"
+    return str(bool(status)).lower()
 
 
 def _author() -> str:
@@ -90,16 +118,45 @@ def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRu
         # Without it mlflow silently writes to ./mlruns, and the run never reaches the server
         raise RuntimeError("MLFLOW_TRACKING_URI is not set (dev: http://localhost:5000, see .env.example)")
 
-    mlflow.set_experiment(EXPERIMENT)
     tags = {
-        "git_commit": _git("rev-parse", "HEAD") or "unknown",
+        "git_commit": _git_commit(),
         "git_branch": _git_branch(),
-        "git_dirty": str(bool(_git("status", "--porcelain"))).lower(),  # uncommitted code changes
+        "git_dirty": _git_dirty(),
         "author": _author(),
         "data_version": data_version(raw_dir),
     }
+    if os.getenv("GITHUB_ACTIONS") == "true" and tags["git_commit"] == "unknown":
+        # A model registered from CI must be traceable to the code that trained it
+        raise RuntimeError("git_commit is unknown in CI: build the training image with "
+                           "--build-arg GIT_COMMIT=... (see docker/train.Dockerfile)")
+
+    mlflow.set_experiment(EXPERIMENT)
     run_name = f"{model_name}-{datetime.now():%Y%m%d-%H%M}"
     with mlflow.start_run(run_name=run_name, tags=tags) as run:
+        yield run
+
+
+@contextmanager
+def start_fold_run(
+    number: int, train_period: tuple[Any, Any], val_period: tuple[Any, Any]
+) -> Generator[mlflow.ActiveRun, None, None]:
+    """Open fold-<number> as a run nested under the active run, with its dates and the parent's D-006 tags.
+
+    A fold logs the same metrics and confusion matrix as a single-split run, so one fold can be
+    inspected like any run. Its model is not logged: folds only measure the config.
+    """
+    parent = mlflow.active_run()
+    if parent is None:
+        raise RuntimeError("start_fold_run must be called inside start_run")
+    # Copy the git/author/data tags; mlflow.* are MLflow's own (run name, parent id) and set per run
+    tags = {k: v for k, v in MlflowClient().get_run(parent.info.run_id).data.tags.items()
+            if not k.startswith("mlflow.")}
+    with mlflow.start_run(run_name=f"fold-{number}", nested=True, tags=tags) as run:
+        mlflow.log_params({
+            "fold": number,
+            "train_start": str(train_period[0]), "train_end": str(train_period[1]),
+            "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+        })
         yield run
 
 
@@ -109,12 +166,16 @@ def log_params(
     seed: int,
     features: Sequence[str],
     split_strategy: str,
+    n_folds: int,
     train_period: tuple[Any, Any],
     val_period: tuple[Any, Any],
+    test_period: tuple[Any, Any],
 ) -> None:
-    """The chosen model and only its own hyperparameters, the seed, the features and each split's date range.
+    """The chosen model and only its own hyperparameters, the seed, the features and the split's date ranges.
 
-    The blocks of models that were not trained are left out; the full config is attached by log_config.
+    train_* is what the registered model was trained on; val_* spans every fold's validation days;
+    test_* is held out for promotion. The blocks of models that were not trained are left out; the
+    full config is attached by log_config.
     """
     mlflow.log_params({
         "model": model_name,
@@ -122,8 +183,10 @@ def log_params(
         "seed": seed,
         "features": ",".join(features),
         "split_strategy": split_strategy,
+        "n_folds": n_folds,
         "train_start": str(train_period[0]), "train_end": str(train_period[1]),
         "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+        "test_start": str(test_period[0]), "test_end": str(test_period[1]),
     })
 
 

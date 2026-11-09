@@ -1,1 +1,71 @@
-# on PR: lint + tests
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Code Style
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.21"
+
+      - name: Run Ruff linter
+        run: uv run --locked ruff check .
+
+  test:
+    name: Test Suite
+    needs: lint
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.21"
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev --group serve --group train
+
+      - name: Run Pytest
+        run: uv run --locked pytest
+
+  docker-build:
+    name: Docker Build
+    needs: test
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build API Docker container
+        run: docker build -f docker/api.Dockerfile -t flight-api:ci .
+
+      - name: Build Training Docker container
+        env:
+          GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          docker build -f docker/train.Dockerfile -t flight-train:ci \
+            --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+            --build-arg GIT_BRANCH="$GIT_BRANCH" \
+            --build-arg GIT_DIRTY="$(test -z "$(git status --porcelain)" && echo false || echo true)" \
+            .
+
+      - name: Prune dangling Docker build layers
+        run: docker image prune -f
+

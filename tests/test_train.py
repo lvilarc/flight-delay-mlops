@@ -1,4 +1,6 @@
-"""train.py: overrides, the first-version data loading, and a full run on a small fake dataset."""
+"""train.py: overrides, the data loading, and full runs (calendar and cross-validated) on a small fake dataset."""
+
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -41,7 +43,7 @@ def test_override_can_add_a_param_to_a_model_block(config):
     assert config["models"]["lgbm"]["max_depth"] == 8
 
 
-@pytest.mark.parametrize("item", ["sed=1", "models.xgb.max_depth=3", "split.strategy=positional"])
+@pytest.mark.parametrize("item", ["sed=1", "models.xgb.max_depth=3", "split.folds=5"])
 def test_override_of_unknown_key_is_rejected(config, item):
     """A key that is not in the config is a typo, not a new setting."""
     with pytest.raises(KeyError, match="is not in the config"):
@@ -56,14 +58,35 @@ def test_override_without_equals_is_rejected(config):
 
 # ---------------------------------------------------------------- data loading
 
-def test_split_files_are_the_calendar_months(tmp_path):
-    """train = the 12 months of 2022; a missing month fails with its file name."""
+def test_month_files_cover_the_period(tmp_path):
+    """A period needs every month it touches; a missing month fails with its file name."""
     for month in range(1, 13):
         (tmp_path / f"ontime_2022_{month:02d}.csv").touch()
-    files = dataset.split_files("train", tmp_path)
-    assert [f.name for f in files] == [f"ontime_2022_{m:02d}.csv" for m in range(1, 13)]
+    files = dataset.month_files((date(2022, 3, 15), date(2022, 5, 2)), tmp_path)
+    assert [f.name for f in files] == ["ontime_2022_03.csv", "ontime_2022_04.csv", "ontime_2022_05.csv"]
     with pytest.raises(FileNotFoundError, match="ontime_2023_01.csv"):
-        dataset.split_files("validation", tmp_path)
+        dataset.month_files((date(2022, 12, 1), date(2023, 1, 31)), tmp_path)
+
+
+def test_available_days_span_the_raw_months(tmp_path):
+    """From the first day of the first CSV's month to the last day of the last one's."""
+    for name in ("ontime_2022_02.csv", "ontime_2022_01.csv", "ontime_2023_06.csv"):
+        (tmp_path / name).touch()
+    assert dataset.available_days(tmp_path) == (date(2022, 1, 1), date(2023, 6, 30))
+
+
+def test_load_period_keeps_only_its_days_sorted_and_rows_in_cuts_by_day(tmp_path):
+    """load_period drops days outside the period and sorts by FL_DATE; rows_in includes both edge days."""
+    days = [20, 3, 15, 3, 28, 10]                        # unsorted, as a CSV may be
+    pd.DataFrame({
+        "FL_DATE": [f"1/{d}/2022 12:00:00 AM" for d in days],
+        "DISTANCE": [float(d) for d in days],
+        "ARR_DELAY": 0.0, "CANCELLED": 0.0, "DIVERTED": 0.0,
+    }).to_csv(tmp_path / "ontime_2022_01.csv", index=False)
+
+    loaded = dataset.load_period((date(2022, 1, 3), date(2022, 1, 20)), ["DISTANCE"], tmp_path)
+    assert list(loaded.FL_DATE.dt.day) == [3, 3, 10, 15, 20]
+    assert list(dataset.rows_in(loaded, (date(2022, 1, 10), date(2022, 1, 15))).FL_DATE.dt.day) == [10, 15]
 
 
 def test_feature_groups_rejects_columns_that_are_not_allowed():
@@ -129,30 +152,67 @@ def fake_env(tmp_path, monkeypatch):
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path}/mlflow.db")
 
 
+def registered_run(version):
+    """The run that registered the challenger, checking it is the given version."""
+    client = mlflow.MlflowClient()
+    model_version = client.get_model_version_by_alias("flight-delay", "challenger")
+    assert int(model_version.version) == version
+    return client.get_run(model_version.run_id)
+
+
+def fold_runs(run):
+    """The fold runs nested under a run, in fold order."""
+    return mlflow.MlflowClient().search_runs(
+        [run.info.experiment_id], f"tags.mlflow.parentRunId = '{run.info.run_id}'",
+        order_by=["attributes.run_name ASC"],
+    )
+
+
 @pytest.mark.parametrize("overrides", [
     ["model=dummy"],
     ["model=dummy", "models.dummy.strategy=stratified"],
     ["model=logreg"],
     ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2"],
+    ["model=dummy", "split.strategy=blocked"],
 ])
-def test_full_run_logs_and_registers_a_working_model(fake_env, overrides):
-    """A run trains, logs the D-006 metrics and the config with overrides, and registers a model the API can use."""
-    version = train.main(overrides)
-
-    client = mlflow.MlflowClient()
-    model_version = client.get_model_version_by_alias("flight-delay", "challenger")
-    assert int(model_version.version) == version
-
-    run = client.get_run(model_version.run_id)
+def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, overrides):
+    """A run with folds (expanding by default) logs one nested run per fold and their mean on the parent,
+    and registers a model trained on the whole development period that the API can use."""
+    run = registered_run(train.main(overrides))
     assert run.data.params["model"] == overrides[0].removeprefix("model=")
-    # The fake data has random days, so the exact first/last days vary; the months must not
-    assert run.data.params["train_start"].startswith("2022-01")
-    assert run.data.params["train_end"].startswith("2022-12")
-    assert run.data.params["val_start"].startswith("2023-01")
-    assert run.data.params["val_end"].startswith("2023-06")
-    assert 0 <= run.data.metrics["macro_f1"] <= 1
 
-    # The served model takes raw columns typed as src/api/schemas.py sends them: int, float, str
+    folds = fold_runs(run)
+    assert [f.info.run_name for f in folds] == ["fold-1", "fold-2", "fold-3"]
+    assert run.data.metrics["macro_f1"] == pytest.approx(np.mean([f.data.metrics["macro_f1"] for f in folds]))
+    assert "macro_f1_std" in run.data.metrics
+
+    # The registered model trained on every development day, all before the test
+    assert run.data.params["train_start"] == folds[0].data.params["train_start"] == "2022-01-01"
+    assert run.data.params["train_end"] == folds[-1].data.params["val_end"]
+    assert run.data.params["train_end"] < run.data.params["test_start"]
+    assert_api_can_use_challenger()
+
+
+def test_calendar_run_is_one_holdout(fake_env):
+    """calendar trains once on 2022, scores on 2023 Jan-Jun, registers that model, and has no fold runs."""
+    run = registered_run(train.main(["model=dummy", "split.strategy=calendar"]))
+    params = run.data.params
+    assert (params["train_start"], params["train_end"]) == ("2022-01-01", "2022-12-31")
+    assert (params["val_start"], params["val_end"]) == ("2023-01-01", "2023-06-30")
+    assert (params["test_start"], params["n_folds"]) == ("2023-07-01", "1")
+    assert 0 <= run.data.metrics["macro_f1"] <= 1
+    assert not fold_runs(run)
+    assert_api_can_use_challenger()
+
+
+def test_unknown_split_strategy_fails_before_loading(fake_env):
+    """A typo in split.strategy fails with the valid names, before any data is read or run is started."""
+    with pytest.raises(ValueError, match="expected one of"):
+        train.main(["split.strategy=positional"])
+
+
+def assert_api_can_use_challenger():
+    """The challenger takes raw columns typed as src/api/schemas.py sends them (int, float, str)."""
     loaded = mlflow.pyfunc.load_model("models:/flight-delay@challenger")
     request = pd.DataFrame([{
         "CRS_DEP_TIME": 1015, "CRS_ARR_TIME": 1209, "CRS_ELAPSED_TIME": 114.0, "DISTANCE": 425.0,

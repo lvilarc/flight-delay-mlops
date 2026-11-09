@@ -52,13 +52,15 @@
 - **Decision:**
   - **Server:** clients read `MLFLOW_TRACKING_URI` (dev: `http://localhost:5000`, prod: VM1). Never hardcoded.
   - **Experiment:** `flight-delay`. **Run name:** `<model>-<YYYYMMDD-HHMM>` (e.g. `lgbm-20261020-1430`).
-  - **Params:** `model` (the name of the trained model), its hyperparameters only (not the other blocks in the config), `seed`, `features` (the subset used), `split_strategy`, `train_start`, `train_end`, `val_start`, `val_end`.
-  - **Metrics (validation set):** `macro_f1` (main metric), plus `precision_<class>`, `recall_<class>` and `f1_<class>` for `on_time`, `moderate_delay`, `severe_delay`. `accuracy` is logged for reference only.
-  - **Artifacts:** the model with its signature and an input example, the training config, the confusion matrix.
+  - **Fold runs:** with a cross-validated split (`expanding` or `blocked`, D-009) each fold is a run nested under the training run, named `fold-<n>`. It has the same tags as its parent, the params `fold`, `train_start`, `train_end`, `val_start`, `val_end`, the metrics below plus `fit_seconds` and its own confusion matrix. Its model is not logged: folds only measure the config. With `calendar` (one fixed holdout) there are no fold runs.
+  - **Params:** `model` (the name of the trained model), its hyperparameters only (not the other blocks in the config), `seed`, `features` (the subset used), `split_strategy`, `n_folds` (1 for `calendar`), `train_start`/`train_end` (the days the registered model was trained on), `val_start`/`val_end` (from the first fold's validation start to the last fold's end), `test_start`/`test_end` (held out for promotion, never loaded during training).
+  - **Metrics (validation set):** `macro_f1` (main metric), plus `precision_<class>`, `recall_<class>` and `f1_<class>` for `on_time`, `moderate_delay`, `severe_delay`. `accuracy` is logged for reference only, `fit_seconds` for cost. With folds the training run logs the mean of each metric over the folds under the same names, plus `macro_f1_std` (how much the folds disagree) and `final_fit_seconds`.
+  - **Artifacts:** the model with its signature and an input example, the training config, the confusion matrix (with folds: the fold matrices added up).
   - **Tags:** `git_commit`, `git_branch`, `git_dirty` (`true` if the run used uncommitted code), `author`, `data_version` (number of raw files + a short hash of their names and sizes).
-  - **Registry:** model `flight-delay`. Alias `champion` is the version the API serves; `challenger` is a candidate under evaluation. Promotion means moving the `champion` alias. Every training run registers a new version and moves `challenger` to it; moving `champion` is a separate, deliberate step.
-  - **Code:** `src/training/tracking.py` is the only training module that imports `mlflow`. It refuses to start a run if `MLFLOW_TRACKING_URI` is unset (otherwise MLflow silently writes to a local `./mlruns`).
-- **Why:** Macro-F1 because the classes are imbalanced (79% / 14% / 7%), so accuracy hides poor delay detection. Aliases instead of stages because MLflow is moving away from stages, and the promotion history stays visible in the registry.
+  - **Registry:** model `flight-delay`. Alias `champion` is the version the API serves; `challenger` is a candidate under evaluation. Promotion means moving the `champion` alias. Every training run registers a new version and moves `challenger` to it; moving `champion` is a separate, deliberate step, decided on the test period. With `calendar` the registered model is the one trained on the holdout's train days; with folds it is trained again on the whole development period (every day before the test) after the folds.
+  - **Code:** `src/training/tracking.py` is the only training module that imports `mlflow`. It refuses to start a run if `MLFLOW_TRACKING_URI` is unset (otherwise MLflow silently writes to a local `./mlruns`), and refuses a fold run outside a training run.
+- **Why:** Macro-F1 because the classes are imbalanced (79% / 14% / 7%), so accuracy hides poor delay detection. Aliases instead of stages because MLflow is moving away from stages, and the promotion history stays visible in the registry. Nested fold runs instead of `fold<n>_` metric names because each fold then looks like a single-split run (same metric names, its own dates and confusion matrix), and the parent's mean keeps `macro_f1` comparable between `calendar` and cross-validated runs. The test period is kept out of training runs so that models are chosen on the folds and only confirmed on the test.
+- **Update (2026-10-27):** added fold runs, `n_folds`, `test_start`/`test_end`, `macro_f1_std` and `final_fit_seconds` for the cross-validated splits of D-009.
 - **Status:** Open to discussion with the team; changes are recorded here.
 - **Owner:** Lucas
 
@@ -72,3 +74,54 @@
   - Background job workers are turned off (`MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false`): they serve GenAI features we don't use, and cut the server's memory from about 1.2 GB to about 400 MB.
 - **Trade-off:** Postgres is one more container and a password to manage (in `.env`, never committed). SQLite would be simpler but is less suited to concurrent writes.
 - **Owner:** Lucas
+
+## D-008: Dataset temporal splitting (2026-10-17)
+- **Context:** The dataset must be split into 3 sets: *Training* for learning patterns and optimizing model parameters, *Validation* for tuning of hyperparameters and detecting overfitting and *Testing* for a final unbiased performance evaluation.
+- **How and Why** The model is trained on the training set, evaluated on the validation set and tweaked according to the results on the validation set. Finaly, the model that performed the best on the validation test is picked, and the results are confirmed on the test set. Temporal splitting will be used to simulate what is done in the real cenario of production: the model is trained with the history of the past to make predictions of the future. If a standard random division was used, data leakage would be a problem as the model would very likely be learning with patterns of the "future" to predict the "past".
+- **Decision:** A 70/15/15 splitting was chosen, respectively, as it is a common split ratio of datasets in machine learning. Moreover, divison will be made taking into account dates/time (temporal splitting).
+- **Update:** After discussion with the team, 70/15/15 and 50/25/25 (2022 for training, first half of 2023 for validation, second half of 2023 for testing) will be used only as an inicial fixed splits for experimenting. Cross validation in time series and cross validation with blocked split will be made (refer do D-009). 
+- **References**
+  - https://www.lightly.ai/blog/train-test-validation-split
+  - https://developers.google.com/machine-learning/crash-course/overfitting/dividing-datasets
+  - https://datature.io/glossary/dataset-splitting
+  - https://www.researchgate.net/figure/Data-splitting-strategy-based-on-temporal-splitting-The-data-set-is-split-into-train_fig1_37839326
+- **Owner:** Miguel
+
+## D-009: Time-series cross-validation strategies (2026-10-21)
+- **Context:** The initial temporal holdouts in D-008 provide a useful first benchmark, but a single train/validation/test split can make model selection dependent on one particular period. The data is ordered in time, and the production use case is to predict future flights from historical flights. Therefore, conventional random K-fold cross-validation is not appropriate because it can train on future observations and evaluate on past observations. However, for the sake of experimenting and comparison with future metrics, tests will be made with 70/15/15 and 50/25/25 (train on 2022, validate on the first half of 2023, test on the second half of 2023)
+- **Decision:** We will keep three separate dataset roles throughout the workflow: Training, Validation and Testing.
+
+  After discussion with the professor and searching on this matter, two data leakage-safe validation strategies will be tested:
+  1. **Expanding-window (rolling-origin) validation:** each fold trains on an earlier period and validates on the immediately following period. The training window grows for each fold, allowing the model to use all history available at that point in time.
+  2. **Blocked time-series validation:** the data is divided into consecutive, non-overlapping time blocks. Each fold uses earlier block(s) for training and a later block for validation, without shuffling observations across time.
+- **How and why:**
+  - All folds must preserve chronological order: training observations always precede validation observations.
+  - Splits must be made on complete calendar dates so flights from one day cannot appear in more than one partition.
+  - The target must not be stratified across folds. Different class proportions between periods are a property of the data and should remain visible during evaluation.
+  - The test split is fixed, it being the last 15% of the dataset. This way, as a starting point,there is one less variable to work with and figure out if it is decisive in the results of model training. This was also discussed with the professor.
+- **Trade-offs:**
+  - Fixed-window blocked validation gives comparable training/validation periods within each fold, but may use less history than is available in later periods.
+  - Expanding-window validation reflects the production scenario and uses all history available at each fold, but later folds contain more training data and are not fully independent.
+- **References:**
+  - https://towardsdatascience.com/reduce-bias-in-time-series-cross-validation-with-blocked-split-4ecbfc88f5a4/ (blocked time-series validation)
+  - https://medium.com/@soumyachess1496/cross-validation-in-time-series-566ae4981ce4 (time-series cross-validation)
+  - https://scikit-learn.org/stable/modules/cross_validation.html#time-series-split (TimeSeriesSplit)
+- **Discussion with the team:** 
+  - Is it better to leave the test split fixed? Or would it be better to also change it with each fold and/or time block? In the first fold, the validation is bigger than the train, is this a problem?
+  - Should we have def dataset_blocked_time_series_splits and def dataset_expanding_window_splits or just one def for the two? The only thing that chages between them is the code from boundaries = [] until the return of the function
+- **Owner:** Miguel
+
+## D-010: Self-hosted GitHub Actions runner on VM1 for CI/CD (2026-10-27)
+- **Context:** The DEI virtual machines (VM1 and VM2) operate inside DEI's private network and are not reachable from the external internet without a VPN. Additionally, running tests, building containers, and training models on the 24-month BTS dataset (~4.5 GB) requires substantial memory, CPU, and local disk access that would quickly exhaust GitHub Actions' free hosted runner limits (7 GB RAM, 2,000 min/month).
+- **Decision:** Run all GitHub Actions CI/CD workflows (`ci.yml`, `train.yml`, `deploy.yml`) on a **self-hosted GitHub Actions runner installed on VM1** (`runs-on: self-hosted`, running as a `systemd` service under a dedicated `github-runner` user in the `docker` and `mlops` groups):
+  - **Continuous Integration (`ci.yml`):** Runs `ruff` linting, `pytest` unit/contract tests, and Docker build validation (`docker/api.Dockerfile` and `docker/train.Dockerfile`) directly on VM1 using its persistent local `uv` and Docker BuildKit caches.
+  - **Training & Quality Gates (`train.yml`):** Mounts `/opt/flight-delay-mlops/data/raw` (read-only) into the training container, logs runs to local MLflow (`http://localhost:5000`), and evaluates `@challenger` vs. `@champion`.
+  - **Continuous Deployment (`deploy.yml`):** Deploys promoted `champion` models and updates the serving stack on VM2 over the internal DEI network.
+- **Why (Self-hosted runner on VM1):**
+  - **Firewall & VPN bypass via outbound polling:** The runner on VM1 initiates an outbound HTTPS connection to GitHub (`port 443`). GitHub Actions orchestrates workflows inside DEI's private network without exposing inbound ports or maintaining brittle VPN tunnels inside cloud runners.
+  - **Persistent local caching & zero cloud minute usage:** Unlike ephemeral `ubuntu-latest` VMs that redownload dependencies and Docker layers on every run, VM1 retains `~/.cache/uv` and Docker layer caches locally on disk, making CI runs faster while consuming zero GitHub Free minutes.
+  - **Data locality (zero network transfer):** The 4.5 GB raw BTS dataset (`/opt/flight-delay-mlops/data/raw`) resides on VM1's local filesystem and mounts directly into containers without network downloads.
+  - **Direct localhost access to MLflow (D-007):** Because MLflow on VM1 binds strictly to `127.0.0.1:5000` for security, running workflows on VM1 allows direct loopback communication without exposing MLflow externally.
+  - **Workload isolation (protecting VM2 serving latency):** Placing the runner on VM1 rather than VM2 guarantees that CPU/RAM spikes during CI, Docker builds, or model training never starve the live FastAPI `/classify` endpoint on VM2 during centralized evaluation rounds.
+- **Trade-off:** Since VM1 has a single runner instance, jobs execute sequentially on VM1 (mitigated via workflow `concurrency` cancellation for superseded commits) and require pruning dangling Docker layers (`docker image prune -f`) so VM1's disk does not fill up.
+- **Owner:** João (Area C)
