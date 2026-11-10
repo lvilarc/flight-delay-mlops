@@ -55,6 +55,7 @@ def test_full_run_follows_d006(store, model_and_data):
         tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "calendar", 1,
                             ("2022-01-01", "2022-12-31"), ("2023-01-01", "2023-06-30"),
                             ("2023-07-01", "2023-12-31"))
+        tracking.log_decision({"rule": "min_cost", "cost": [[0, 1, 2], [3, 0, 1], [4, 1, 0]]})
         tracking.log_metrics(all_metrics())
         tracking.log_confusion_matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
         version = tracking.log_model(model, X.head(2))
@@ -69,6 +70,8 @@ def test_full_run_follows_d006(store, model_and_data):
     assert logged.data.params["val_end"] == "2023-06-30"
     assert logged.data.params["n_folds"] == "1"
     assert logged.data.params["test_start"] == "2023-07-01"
+    assert logged.data.params["decision_rule"] == "min_cost"
+    assert logged.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"
     assert set(tracking.REQUIRED_METRICS) <= set(logged.data.metrics)
     for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
         assert tag in logged.data.tags
