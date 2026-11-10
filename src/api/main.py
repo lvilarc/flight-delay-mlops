@@ -38,10 +38,13 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.get("/health", status_code=status.HTTP_200_OK, tags=["System"])
 async def health_check():
-    """Health check endpoint indicating service availability and model loading status."""
+    """Health check endpoint indicating service availability and loaded model lineage."""
     return {
         "status": "healthy",
         "model_loaded": predictor.is_loaded(),
+        "model_source": predictor.model_source,
+        "model_version": predictor.model_version,
+        "run_id": predictor.run_id,
     }
 
 
