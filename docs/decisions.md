@@ -151,3 +151,66 @@
 - **Next (VM2):** the registry will be exposed on VM1's internal address over HTTPS (self-signed certificate trusted by VM2's Docker) with a login (htpasswd), since Docker allows login only over TLS and an open registry would let anyone on the DEI network push images. A deploy-only runner on VM2 (label `vm2`) will pull and start the API, instead of SSH from VM1: no keys between the VMs, every step visible in GitHub Actions, and VM2 still runs no builds or training (D-010).
 - **Trade-off:** the registry never deletes images by itself, and every commit on `main` adds two. Deletion is enabled (`REGISTRY_STORAGE_DELETE_ENABLED`) so a cleanup job can later keep the last N versions plus the deployed one and run `garbage-collect`. Training a branch that is not on `main` now needs a merge first.
 - **Owner:** Lucas
+
+## D-013: Prediction log (2026-11-09)
+- **Context:** Labels arrive only after each evaluation round, when the professor releases them. To monitor the model we must keep, for every flight we answered, what we received and what we predicted, so it can later be joined with its label. Prometheus keeps only aggregated time series, not individual flights.
+- **Decision:**
+  - The API writes **one JSON line per flight** (JSONL) with: the **raw record as received**, including columns the schema ignores (e.g. `OP_CARRIER_FL_NUM`, `TAIL_NUM`, needed for the join), `request_id`, the flight's index in the batch, `served_at`, `model_version` and `run_id`, `source` (`model` or `fallback`), the predicted class and, when the model provides them, the class probabilities (mapped by the model's `classes_`, not by position).
+  - The raw body is captured separately; the schema keeps `extra="ignore"`, so validation does not change.
+  - Plain text files on a VM2 volume, one file per day and per worker (no write conflicts between Uvicorn workers). Rejected requests (422) go to a separate file.
+  - The line is written **after** the response is built. A logging failure never breaks a prediction; it is counted as a metric instead (D-014) and alerted on (D-017).
+  - Analysis windows use the flight's `FL_DATE`, not `served_at`.
+  - Join with labels on `FL_DATE + OP_UNIQUE_CARRIER + OP_CARRIER_FL_NUM + ORIGIN`; if the flight number is missing, on `FL_DATE + OP_UNIQUE_CARRIER + ORIGIN + DEST + CRS_DEP_TIME`.
+- **Why:** JSONL is append-only, needs no database, and is read directly by pandas in the monitoring job. Logging the raw record (not only the 12 features) keeps the join key and lets us study columns the current model does not use. Writing after the response keeps logging off the latency path.
+- **Alternatives rejected:** A database (one more service to run and back up for an append-only log); logging only the validated features (loses the flight number, so the join becomes ambiguous).
+- **Trade-off:** Files grow without limit and need rotation or cleanup; logging the raw record stores more than the model needs.
+- **Status:** Design for the checkpoint; the change in `src/api` will be made by Bernardo and explained to João (Area C).
+- **Owner:** Bernardo (Area D)
+
+## D-014: What we measure (2026-11-09)
+- **Context:** Two different questions: is the **service** healthy (does the API answer, fast and without errors)? and is the **model** healthy (are its predictions still right)? The first can be answered in real time; the second only after labels arrive.
+- **Decision:**
+  - **Service metrics** (exposed to Prometheus, real time): requests and flights served, latency, 422 and 500 errors, batch size, predictions served by the fallback, share of each predicted class, log write failures.
+  - **Model metrics** (computed when labels arrive, after the join of D-013): the team's main metric, with `src/training/evaluate.py` so that numbers match training. Today that is `macro_f1`; if the cost-sensitive rule (D-011) is accepted, `expected_cost` too. We also report per-class precision and recall, with attention to `severe_delay`.
+- **Why:** Reusing the training metric code avoids two implementations giving different numbers for the "same" metric. Per-class numbers matter because a drop in `severe_delay` recall can hide inside a stable macro average.
+- **Status:** The main metric follows the team's choice.
+- **Owner:** Bernardo (Area D)
+
+## D-015: Drift detection (2026-11-09)
+- **Context:** Between label releases, drift is the only signal about the model. Every drift check compares a **reference** with a **current window**, using a **distance** and a **threshold**.
+- **Decision:**
+  - **Distance:** Population Stability Index (PSI) on each of the 12 model features: `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
+  - **Distributions:** share per value for categoricals and calendar features; hour of day (`hhmm // 100 % 24`) for `CRS_DEP_TIME` and `CRS_ARR_TIME`; bins from the reference deciles (open-ended outer bins) for `DISTANCE` and `CRS_ELAPSED_TIME`. Bins come from the reference only, so both sides are cut the same way (`notebooks/02_drift_exploration.ipynb`).
+  - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from.
+  - **Prediction drift:** PSI of the predicted class shares, with the **served model's own predicted shares on the test period** as reference (not the true class shares: a cost-sensitive rule predicts fewer delays by design, which would look like permanent drift).
+  - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly).
+  - **Thresholds (provisional):** 0.1 (moderate change) and 0.25 (large change), the usual values from credit scoring.
+- **Why PSI and not a statistical test (KS, chi-square):** with hundreds of thousands of flights per window, a test calls any tiny difference "significant". PSI measures how big the change is, which is what decides an alert.
+- **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-016) and depends on the binning.
+- **Status:** Provisional. Thresholds will be calibrated with the natural month-to-month variation in 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
+- **Owner:** Bernardo (Area D)
+
+## D-016: Subgroup monitoring (2026-11-09)
+- **Context:** The overall metric is an average: a sharp drop in one airline or one airport (e.g. a carrier's operational collapse) barely moves it. The project asks for performance per carrier and per origin airport.
+- **Decision:**
+  - When labels arrive, the D-014 metrics are also computed per `OP_UNIQUE_CARRIER` and per `ORIGIN` (the `monitoring_groups` in `configs/allowed_columns.yaml`).
+  - Each subgroup is compared with **its own baseline**: the served model's metric for that subgroup on the test period, logged with the model version in MLflow.
+  - A subgroup is evaluated only if it has at least **N** flights in the window. Smaller groups are shown in the dashboard but cannot raise alerts.
+  - Grafana shows a ranking of the subgroups that dropped the most.
+- **Why:** Some airports are naturally harder. Comparing them with the overall metric would flag them forever; comparing each with itself flags only change. The minimum size avoids alerts caused by a handful of unusual flights.
+- **Alternatives rejected:** Merging small groups into "other" (mixes unrelated airports and dilutes a real drop).
+- **Status:** Provisional. N comes from the number of flights per carrier and per airport per month (notebook, question 5); the merging of small groups may be revisited.
+- **Owner:** Bernardo (Area D)
+
+## D-017: Alerts (2026-11-09)
+- **Context:** D-013 to D-016 produce dozens of numbers. Alerts decide which of them call for attention. Alerts that fire too often get ignored, so each needs a justified threshold and a clear action.
+- **Decision:**
+  - **Two levels:** `warning` (look into it) and `critical` (act).
+  - **Service** (real time, must hold for 5 minutes before firing, so short spikes are ignored): high 500 error rate, high p95 latency, predictions served by the fallback, log write failures, high 422 rate.
+  - **Model without labels** (each drift window): feature or prediction PSI ≥ 0.1 → `warning`, ≥ 0.25 → `critical`; unseen category share above a limit → `warning`.
+  - **Model with labels** (each label release): overall metric or a subgroup metric (with at least N flights) dropping more than a margin from its test baseline.
+  - **Drift alone never triggers retraining.** It is an early warning to investigate. Retraining (bonus) is triggered only when the labels confirm that performance dropped.
+  - Alert rules are **written in files in the repository** and loaded at startup ("alerts as code"), not created in the Grafana UI.
+- **Why:** Drift says the data changed, not that the model got worse: more flights to Florida in December raise the PSI of `DEST`, but if the model handles them well, retraining is wasted work and may replace a good model with a worse one. Rules in git are reviewed in PRs and survive a rebuilt container.
+- **Status:** Provisional. Numeric limits (error rate, latency, unseen share, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
+- **Owner:** Bernardo (Area D)
