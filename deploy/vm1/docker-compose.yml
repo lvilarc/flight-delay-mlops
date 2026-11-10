@@ -1,5 +1,6 @@
-# VM1 (production): MLflow tracking server + model registry, backed by Postgres.
-# Same setup as docker-compose.dev.yml, plus automatic restarts.
+# VM1 (production): MLflow tracking server + model registry, backed by Postgres,
+# and the Docker image registry for the CI-built images (D-012).
+# MLflow is the same setup as docker-compose.dev.yml, plus automatic restarts.
 #
 # On VM1, from the repo root:
 #   cp .env.example deploy/vm1/.env       (once; set a real POSTGRES_PASSWORD)
@@ -50,6 +51,20 @@ services:
     volumes:
       - mlartifacts:/mlartifacts   # artifact store: models, configs, plots
 
+  registry:                        # Docker image registry: CI pushes versioned images, workflows pull them (D-012)
+    image: registry:3.0.0
+    restart: unless-stopped
+    environment:
+      # Allows deleting old tags, so a cleanup job can garbage-collect them later
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    ports:
+      # Only on VM1's localhost for now, like MLflow: no login yet. Docker trusts localhost registries
+      # without TLS, so the runner pushes to localhost:5001. VM2 access (HTTPS + login) comes with deploy.yml.
+      - "127.0.0.1:5001:5000"
+    volumes:
+      - registry:/var/lib/registry
+
 volumes:
   pgdata:
   mlartifacts:
+  registry:

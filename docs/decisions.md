@@ -61,6 +61,7 @@
   - **Code:** `src/training/tracking.py` is the only training module that imports `mlflow`. It refuses to start a run if `MLFLOW_TRACKING_URI` is unset (otherwise MLflow silently writes to a local `./mlruns`), and refuses a fold run outside a training run.
 - **Why:** Macro-F1 because the classes are imbalanced (79% / 14% / 7%), so accuracy hides poor delay detection. Aliases instead of stages because MLflow is moving away from stages, and the promotion history stays visible in the registry. Nested fold runs instead of `fold<n>_` metric names because each fold then looks like a single-split run (same metric names, its own dates and confusion matrix), and the parent's mean keeps `macro_f1` comparable between `calendar` and cross-validated runs. The test period is kept out of training runs so that models are chosen on the folds and only confirmed on the test.
 - **Update (2026-10-27):** added fold runs, `n_folds`, `test_start`/`test_end`, `macro_f1_std` and `final_fit_seconds` for the cross-validated splits of D-009.
+- **Update (2026-10-29):** added the params `decision_rule` and `decision_cost`, and the metrics `expected_cost`, `expected_cost_std` and `log_loss` (D-011). D-011 proposes `expected_cost` as the main metric instead of `macro_f1`.
 - **Status:** Open to discussion with the team; changes are recorded here.
 - **Owner:** Lucas
 
@@ -125,13 +126,39 @@
   - **Workload isolation (protecting VM2 serving latency):** Placing the runner on VM1 rather than VM2 guarantees that CPU/RAM spikes during CI, Docker builds, or model training never starve the live FastAPI `/classify` endpoint on VM2 during centralized evaluation rounds.
 - **Trade-off:** Since VM1 has a single runner instance, jobs execute sequentially on VM1 (mitigated via workflow `concurrency` cancellation for superseded commits) and require pruning dangling Docker layers (`docker image prune -f`) so VM1's disk does not fill up.
 - **Owner:** João (Area C)
-## D-012: Prediction log (2026-11-09)
+## D-011: Cost-based decision rule (2026-10-29)
+- **Context:** A model gives a probability for each class, and a rule turns them into one prediction. Until now the rule was argmax (the most probable class) on models trained with `class_weight: balanced`. Balancing weights each class by the inverse of its share (79% / 14% / 7%), which amounts to treating a missed severe delay as ~11× worse than a false alarm. For a passenger it is the other way round: a false delay alert can make them arrive late and miss a flight that left on time, while a missed delay mostly costs waiting time. We want the model to predict a delay only with real evidence.
+- **Decision:**
+  - **Bayes decision rule:** predict the class with the lowest expected cost, `argmin_j Σ_k C[j,k] · p(k|x)`, where `C[j,k]` is the cost of predicting `j` when the truth is `k`. Configured in the `decision` block of `configs/train.yaml` (`rule: min_cost`; `argmax` is kept to compare with older runs).
+  - **Cost matrix** (rows predicted, columns true, order `on_time`, `moderate_delay`, `severe_delay`): `[[0, 1, 2], [3, 0, 1], [4, 1, 0]]`. False alarms cost 3 (moderate) and 4 (severe); missed delays cost 1 (moderate) and 2 (severe); mixing up the two delay classes costs 1. The numbers are a first choice for the first experiments and are set by reasoning about the cost, not tuned to improve a metric (otherwise the argument is circular).
+  - **No `class_weight`:** the costs are expressed once, in the matrix. Balanced weights would distort the probabilities the rule relies on. They can still be tried as an override (`models.lgbm.class_weight=balanced`).
+  - **Saved with the model:** the pipeline is wrapped in `DecisionClassifier` (`src/training/decision.py`) and registered as one model, so the API applies the same rule as training.
+  - **Metrics:** `expected_cost` = the average cost per flight under the matrix (Σ confusion count × cost / number of flights). It is always computed with the configured matrix, whatever the rule, so runs stay comparable. `log_loss` measures how trustworthy the probabilities are, since the rule depends on them.
+  - **Proposed main metric:** `expected_cost` (lower is better) for model selection and promotion, with `macro_f1` and per-class precision/recall kept for reference. Reference point: always predicting `on_time` costs ≈ 0.28 (0.14 × 1 + 0.07 × 2).
+- **Why:** The rule makes the cost of each mistake explicit and versioned, keeps the ordering of the classes (severe vs on_time is worse than severe vs moderate), and lets one trained model work at any trade-off by changing the matrix rather than retraining. Macro-F1 treats every mistake alike and rewards predicting more delays, which is the opposite of what we want.
+- **Trade-off:** Fewer delays are predicted, so delay recall and probably `macro_f1` drop: the rule moves along the model's precision/recall trade-off and does not make the model better. Better features are what improve the model itself.
+- **Status:** Open to discussion with the team; the cost values and the main metric may change after the first experiments.
+- **Owner:** Lucas
+
+## D-012: Build once in CI, deliver the same image from our own registry (2026-11-10)
+- **Context:** CI built both images only to check that the Dockerfiles work, under a fixed `:ci` tag that every run (pull requests included) overwrote and then pruned. Nothing ran those images, and a later stage that reused `:ci` could not know which commit it held. Rebuilding in each stage would give a different artifact from the one CI tested.
+- **Decision:**
+  - **Build once, deliver that image:** on a push to `main`, after lint and tests, CI builds both images, smoke-tests them and pushes them tagged with the commit sha (`flight-api:<sha>`, `flight-train:<sha>`, plus `:main` for the latest). Pull requests build and smoke-test but push nothing. `train.yml` and the deploy stage pull these images and never rebuild them; a commit whose CI run failed has no image, so it cannot be trained or deployed.
+  - **Smoke tests on the images:** pytest runs in the runner's environment, so CI also starts the API image and checks `/health` and one `/classify` (`scripts/smoke_test_api.sh`), imports LightGBM/MLflow/scikit-learn inside it, and runs the training entrypoint with `--help`. This catches what host tests cannot, such as a missing system library (`libgomp1`) or dependency group.
+  - **Our own registry on VM1:** the official `registry` image (pinned `3.0.0`) in `deploy/vm1/docker-compose.yml`, on port 5001 (MLflow uses 5000), bound to VM1's localhost for now. Docker trusts `localhost` registries without TLS, so the VM1 runner pushes and pulls with no extra setup.
+  - **Runner labels:** VM1's runner has the `vm1` label and the workflows use `runs-on: [self-hosted, vm1]`, so jobs keep landing on VM1 once a second runner (VM2) exists.
+- **Why (own registry instead of GHCR):** the repository is private, and GitHub's free package storage is small compared with our images (MLflow + LightGBM, around 1 GB each, two per commit on `main`). The images stay inside the DEI network, pulls are local and fast, and nothing depends on GitHub's limits or availability. It is one more service in the VM1 compose file, run like MLflow.
+- **Next (VM2):** the registry will be exposed on VM1's internal address over HTTPS (self-signed certificate trusted by VM2's Docker) with a login (htpasswd), since Docker allows login only over TLS and an open registry would let anyone on the DEI network push images. A deploy-only runner on VM2 (label `vm2`) will pull and start the API, instead of SSH from VM1: no keys between the VMs, every step visible in GitHub Actions, and VM2 still runs no builds or training (D-010).
+- **Trade-off:** the registry never deletes images by itself, and every commit on `main` adds two. Deletion is enabled (`REGISTRY_STORAGE_DELETE_ENABLED`) so a cleanup job can later keep the last N versions plus the deployed one and run `garbage-collect`. Training a branch that is not on `main` now needs a merge first.
+- **Owner:** Lucas
+
+## D-013: Prediction log (2026-11-09)
 - **Context:** Labels arrive only after each evaluation round, when the professor releases them. To monitor the model we must keep, for every flight we answered, what we received and what we predicted, so it can later be joined with its label. Prometheus keeps only aggregated time series, not individual flights.
 - **Decision:**
   - The API writes **one JSON line per flight** (JSONL) with: the **raw record as received**, including columns the schema ignores (e.g. `OP_CARRIER_FL_NUM`, `TAIL_NUM`, needed for the join), `request_id`, the flight's index in the batch, `served_at`, `model_version` and `run_id`, `source` (`model` or `fallback`), the predicted class and, when the model provides them, the class probabilities (mapped by the model's `classes_`, not by position).
   - The raw body is captured separately; the schema keeps `extra="ignore"`, so validation does not change.
   - Plain text files on a VM2 volume, one file per day and per worker (no write conflicts between Uvicorn workers). Rejected requests (422) go to a separate file.
-  - The line is written **after** the response is built. A logging failure never breaks a prediction; it is counted as a metric instead (D-013) and alerted on (D-016).
+  - The line is written **after** the response is built. A logging failure never breaks a prediction; it is counted as a metric instead (D-014) and alerted on (D-017).
   - Analysis windows use the flight's `FL_DATE`, not `served_at`.
   - Join with labels on `FL_DATE + OP_UNIQUE_CARRIER + OP_CARRIER_FL_NUM + ORIGIN`; if the flight number is missing, on `FL_DATE + OP_UNIQUE_CARRIER + ORIGIN + DEST + CRS_DEP_TIME`.
 - **Why:** JSONL is append-only, needs no database, and is read directly by pandas in the monitoring job. Logging the raw record (not only the 12 features) keeps the join key and lets us study columns the current model does not use. Writing after the response keeps logging off the latency path.
@@ -140,16 +167,16 @@
 - **Status:** Design for the checkpoint; the change in `src/api` will be made by Bernardo and explained to João (Area C).
 - **Owner:** Bernardo (Area D)
 
-## D-013: What we measure (2026-11-09)
+## D-014: What we measure (2026-11-09)
 - **Context:** Two different questions: is the **service** healthy (does the API answer, fast and without errors)? and is the **model** healthy (are its predictions still right)? The first can be answered in real time; the second only after labels arrive.
 - **Decision:**
   - **Service metrics** (exposed to Prometheus, real time): requests and flights served, latency, 422 and 500 errors, batch size, predictions served by the fallback, share of each predicted class, log write failures.
-  - **Model metrics** (computed when labels arrive, after the join of D-012): the team's main metric, with `src/training/evaluate.py` so that numbers match training. Today that is `macro_f1`; if the cost-sensitive rule (D-011) is accepted, `expected_cost` too. We also report per-class precision and recall, with attention to `severe_delay`.
+  - **Model metrics** (computed when labels arrive, after the join of D-013): the team's main metric, with `src/training/evaluate.py` so that numbers match training. Today that is `macro_f1`; if the cost-sensitive rule (D-011) is accepted, `expected_cost` too. We also report per-class precision and recall, with attention to `severe_delay`.
 - **Why:** Reusing the training metric code avoids two implementations giving different numbers for the "same" metric. Per-class numbers matter because a drop in `severe_delay` recall can hide inside a stable macro average.
 - **Status:** The main metric follows the team's choice.
 - **Owner:** Bernardo (Area D)
 
-## D-014: Drift detection (2026-11-09)
+## D-015: Drift detection (2026-11-09)
 - **Context:** Between label releases, drift is the only signal about the model. Every drift check compares a **reference** with a **current window**, using a **distance** and a **threshold**.
 - **Decision:**
   - **Distance:** Population Stability Index (PSI) on each of the 12 model features: `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
@@ -159,14 +186,14 @@
   - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly).
   - **Thresholds (provisional):** 0.1 (moderate change) and 0.25 (large change), the usual values from credit scoring.
 - **Why PSI and not a statistical test (KS, chi-square):** with hundreds of thousands of flights per window, a test calls any tiny difference "significant". PSI measures how big the change is, which is what decides an alert.
-- **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-015) and depends on the binning.
+- **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-016) and depends on the binning.
 - **Status:** Provisional. Thresholds will be calibrated with the natural month-to-month variation in 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
 - **Owner:** Bernardo (Area D)
 
-## D-015: Subgroup monitoring (2026-11-09)
+## D-016: Subgroup monitoring (2026-11-09)
 - **Context:** The overall metric is an average: a sharp drop in one airline or one airport (e.g. a carrier's operational collapse) barely moves it. The project asks for performance per carrier and per origin airport.
 - **Decision:**
-  - When labels arrive, the D-013 metrics are also computed per `OP_UNIQUE_CARRIER` and per `ORIGIN` (the `monitoring_groups` in `configs/allowed_columns.yaml`).
+  - When labels arrive, the D-014 metrics are also computed per `OP_UNIQUE_CARRIER` and per `ORIGIN` (the `monitoring_groups` in `configs/allowed_columns.yaml`).
   - Each subgroup is compared with **its own baseline**: the served model's metric for that subgroup on the test period, logged with the model version in MLflow.
   - A subgroup is evaluated only if it has at least **N** flights in the window. Smaller groups are shown in the dashboard but cannot raise alerts.
   - Grafana shows a ranking of the subgroups that dropped the most.
@@ -175,8 +202,8 @@
 - **Status:** Provisional. N comes from the number of flights per carrier and per airport per month (notebook, question 5); the merging of small groups may be revisited.
 - **Owner:** Bernardo (Area D)
 
-## D-016: Alerts (2026-11-09)
-- **Context:** D-012 to D-015 produce dozens of numbers. Alerts decide which of them call for attention. Alerts that fire too often get ignored, so each needs a justified threshold and a clear action.
+## D-017: Alerts (2026-11-09)
+- **Context:** D-013 to D-016 produce dozens of numbers. Alerts decide which of them call for attention. Alerts that fire too often get ignored, so each needs a justified threshold and a clear action.
 - **Decision:**
   - **Two levels:** `warning` (look into it) and `critical` (act).
   - **Service** (real time, must hold for 5 minutes before firing, so short spikes are ignored): high 500 error rate, high p95 latency, predictions served by the fallback, log write failures, high 422 rate.
@@ -185,5 +212,5 @@
   - **Drift alone never triggers retraining.** It is an early warning to investigate. Retraining (bonus) is triggered only when the labels confirm that performance dropped.
   - Alert rules are **written in files in the repository** and loaded at startup ("alerts as code"), not created in the Grafana UI.
 - **Why:** Drift says the data changed, not that the model got worse: more flights to Florida in December raise the PSI of `DEST`, but if the model handles them well, retraining is wasted work and may replace a good model with a worse one. Rules in git are reviewed in PRs and survive a rebuilt container.
-- **Status:** Provisional. Numeric limits (error rate, latency, unseen share, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-014.
+- **Status:** Provisional. Numeric limits (error rate, latency, unseen share, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
 - **Owner:** Bernardo (Area D)

@@ -174,6 +174,7 @@ def fold_runs(run):
     ["model=logreg"],
     ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2"],
     ["model=dummy", "split.strategy=blocked"],
+    ["model=logreg", "models.logreg.class_weight=balanced", "decision.rule=argmax"],   # as before D-011
 ])
 def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, overrides):
     """A run with folds (expanding by default) logs one nested run per fold and their mean on the parent,
@@ -184,7 +185,12 @@ def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, 
     folds = fold_runs(run)
     assert [f.info.run_name for f in folds] == ["fold-1", "fold-2", "fold-3"]
     assert run.data.metrics["macro_f1"] == pytest.approx(np.mean([f.data.metrics["macro_f1"] for f in folds]))
-    assert "macro_f1_std" in run.data.metrics
+    assert run.data.metrics["expected_cost"] == pytest.approx(
+        np.mean([f.data.metrics["expected_cost"] for f in folds]))
+    assert {"macro_f1_std", "expected_cost_std", "log_loss"} <= set(run.data.metrics)
+    rule = next((o.removeprefix("decision.rule=") for o in overrides if o.startswith("decision.rule=")), "min_cost")
+    assert run.data.params["decision_rule"] == rule
+    assert run.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"
 
     # The registered model trained on every development day, all before the test
     assert run.data.params["train_start"] == folds[0].data.params["train_start"] == "2022-01-01"

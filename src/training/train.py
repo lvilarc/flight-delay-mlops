@@ -24,7 +24,7 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from src.training import dataset, evaluate, splits, tracking
+from src.training import dataset, decision, evaluate, splits, tracking
 from src.training.models import build_pipeline, fit_params, get_spec
 from src.training.paths import PROJECT_ROOT
 
@@ -65,22 +65,29 @@ def load_config(path: str | Path, overrides: list[str]) -> dict[str, Any]:
 
 
 def fit(config: dict[str, Any], groups: dict[str, list[str]], train: pd.DataFrame) -> tuple[Any, float]:
-    """A new pipeline for the configured model fitted on `train`, and how many seconds the fit took.
+    """A new model for the config fitted on `train`, and how many seconds the fit took.
 
-    Each fold and the final model get a new pipeline, so nothing learned in one fold leaks into the next.
+    The model is the pipeline wrapped with the decision rule (D-011). Each fold and the final model
+    get a new one, so nothing learned in one fold leaks into the next.
     """
     name = config["model"]
     pipeline = build_pipeline(name, config["models"][name], config["seed"], groups)
+    model = decision.DecisionClassifier(pipeline, **config["decision"])
     start = time.perf_counter()
-    pipeline.fit(train[config["features"]], train["target"], **fit_params(name, groups))
-    return pipeline, time.perf_counter() - start
+    model.fit(train[config["features"]], train["target"], **fit_params(name, groups))
+    return model, time.perf_counter() - start
 
 
-def score(pipeline: Any, features: list[str], validation: pd.DataFrame) -> tuple[dict[str, float], list[list[int]]]:
-    """D-006 metrics and the confusion matrix of the pipeline on `validation`."""
-    predicted = pipeline.predict(validation[features])
-    return (evaluate.classification_metrics(validation["target"], predicted),
-            evaluate.confusion(validation["target"], predicted))
+def score(model: Any, config: dict[str, Any], validation: pd.DataFrame) -> tuple[dict[str, float], list[list[int]]]:
+    """D-006 and D-011 metrics and the confusion matrix of the model on `validation`."""
+    y_true = validation["target"]
+    proba = model.predict_proba(validation[config["features"]])
+    predicted = model.decide(proba)
+    metrics = {
+        **evaluate.decision_metrics(y_true, predicted, proba, model.classes_, config["decision"]["cost"]),
+        **evaluate.classification_metrics(y_true, predicted),
+    }
+    return metrics, evaluate.confusion(y_true, predicted)
 
 
 def input_example(X: pd.DataFrame) -> pd.DataFrame:
@@ -121,9 +128,10 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"model: {name!r} has no block under models (blocks: {sorted(config['models'])})")
     params = config["models"][name]
 
-    # Check features, params and the split before the slow part (loading the data)
+    # Check features, params, the decision rule and the split before the slow part (loading the data)
     groups = dataset.feature_groups(features)
     build_pipeline(name, params, seed, groups)
+    decision.check(config["decision"])
     raw_dir = dataset.RAW_DIR
     split = config["split"]
     plan = splits.make_plan(split["strategy"], dataset.available_days(raw_dir), split["n_folds"], split["test_ratio"])
@@ -135,13 +143,14 @@ def main(argv: list[str] | None = None) -> int:
 
         tracking.log_params(name, params, seed, features, plan.strategy, len(plan.folds),
                             plan.final_train, plan.validation_span, plan.test)
+        tracking.log_decision(config["decision"])
         tracking.log_config(config)
 
         if len(plan.folds) == 1:                    # calendar: one holdout, its model is the one registered
             fold = plan.folds[0]
             print(f"Training {name} on {fold.train[0]}..{fold.train[1]}...", flush=True)
-            pipeline, fit_seconds = fit(config, groups, dataset.rows_in(data, fold.train))
-            metrics, matrix = score(pipeline, features, dataset.rows_in(data, fold.validation))
+            model, fit_seconds = fit(config, groups, dataset.rows_in(data, fold.train))
+            metrics, matrix = score(model, config, dataset.rows_in(data, fold.validation))
             metrics["fit_seconds"] = fit_seconds
         else:
             fold_metrics, fold_matrices = [], []
@@ -150,29 +159,29 @@ def main(argv: list[str] | None = None) -> int:
                       f"validation {fold.validation[0]}..{fold.validation[1]}", flush=True)
                 with tracking.start_fold_run(number, fold.train, fold.validation):
                     fold_model, fit_seconds = fit(config, groups, dataset.rows_in(data, fold.train))
-                    scores, fold_matrix = score(fold_model, features, dataset.rows_in(data, fold.validation))
+                    scores, fold_matrix = score(fold_model, config, dataset.rows_in(data, fold.validation))
                     del fold_model                  # folds only measure the config
                     tracking.log_metrics({**scores, "fit_seconds": fit_seconds})
                     tracking.log_confusion_matrix(fold_matrix)
-                print(f"  macro_f1={scores['macro_f1']:.3f}", flush=True)
+                print(f"  expected_cost={scores['expected_cost']:.3f}, macro_f1={scores['macro_f1']:.3f}", flush=True)
                 fold_metrics.append({**scores, "fit_seconds": fit_seconds})
                 fold_matrices.append(fold_matrix)
             metrics = evaluate.mean_over_folds(fold_metrics)
             matrix = evaluate.sum_confusions(fold_matrices)
 
             print(f"Training the final {name} on {plan.final_train[0]}..{plan.final_train[1]}...", flush=True)
-            pipeline, final_seconds = fit(config, groups, dataset.rows_in(data, plan.final_train))
+            model, final_seconds = fit(config, groups, dataset.rows_in(data, plan.final_train))
             metrics["final_fit_seconds"] = final_seconds
 
         tracking.log_metrics(metrics)
         tracking.log_confusion_matrix(matrix)
         example = input_example(data.filter(items=features))
         del data                                    # free memory before logging the model
-        version = tracking.log_model(pipeline, example, get_spec(name).skops_trusted_types)
+        version = tracking.log_model(model, example, [*get_spec(name).skops_trusted_types, decision.TRUSTED_TYPE])
 
-    spread = f" (std {metrics['macro_f1_std']:.3f} over {len(plan.folds)} folds)" if len(plan.folds) > 1 else ""
-    print(f"macro_f1={metrics['macro_f1']:.3f}{spread}, "
-          f"recall_severe_delay={metrics['recall_severe_delay']:.3f}, "
+    spread = f" (std {metrics['expected_cost_std']:.3f} over {len(plan.folds)} folds)" if len(plan.folds) > 1 else ""
+    print(f"expected_cost={metrics['expected_cost']:.3f}{spread}, macro_f1={metrics['macro_f1']:.3f}, "
+          f"precision_severe_delay={metrics['precision_severe_delay']:.3f}, "
           f"registered {tracking.REGISTERED_MODEL} v{version} as {tracking.CHALLENGER_ALIAS}")
     return version
 
