@@ -1,0 +1,87 @@
+# Train a model and register it in MLflow (self-hosted runner on VM1, D-010).
+#
+# Pulls the training image that CI built, smoke-tested and published for a commit on main (D-012),
+# and runs it next to the data and the MLflow server on VM1. Nothing is rebuilt here: the image
+# that trains is the one CI validated, and its baked-in commit is what MLflow records.
+# The run registers a new version of `flight-delay` and points @challenger at it; promotion to
+# @champion stays a separate, deliberate step (D-006).
+#
+# Start it from GitHub: Actions -> Train -> Run workflow. Optional inputs:
+#   commit    - train an older main commit (default: the latest commit of the chosen branch)
+#   overrides - config changes, e.g. `model=logreg models.logreg.C=0.1`
+#               (same syntax as python -m src.training.train)
+
+name: Train
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full commit sha to train (empty = latest commit of the selected branch)"
+        required: false
+        default: ""
+      overrides:
+        description: "Config overrides, space-separated key=value (empty = configs/train.yaml as is)"
+        required: false
+        default: ""
+
+# One training at a time on VM1; a second request waits instead of killing a run in progress
+concurrency:
+  group: train
+  cancel-in-progress: false
+
+env:
+  REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
+  DATA_DIR: /opt/flight-delay-mlops/data/raw     # raw BTS CSVs on VM1 (D-010)
+  MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
+
+jobs:
+  train:
+    name: Train and register
+    runs-on: [self-hosted, vm1]
+    timeout-minutes: 360
+    steps:
+      - name: Resolve image
+        env:
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-character sha, got '$COMMIT'"; exit 1; }
+          echo "IMAGE=$REGISTRY/flight-train:$COMMIT" >> "$GITHUB_ENV"
+          echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
+
+      - name: Check data and MLflow are reachable
+        run: |
+          test -n "$(ls -A "$DATA_DIR"/*.csv 2>/dev/null)" || { echo "No CSVs in $DATA_DIR"; exit 1; }
+          curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "MLflow not reachable at $MLFLOW_TRACKING_URI"; exit 1; }
+
+      - name: Pull training image
+        run: |
+          docker pull "$IMAGE" || {
+            echo "::error::$IMAGE is not in the registry. CI publishes images only for commits on main"
+            echo "::error::whose CI run passed: check that $COMMIT is on main and its CI run is green."
+            exit 1
+          }
+
+      - name: Train
+        env:
+          OVERRIDES: ${{ inputs.overrides }}
+        run: |
+          set -o pipefail
+          set -f   # overrides are split on spaces but never glob-expanded
+          docker run --rm --network host \
+            -v "$DATA_DIR":/app/data/raw:ro \
+            -e MLFLOW_TRACKING_URI \
+            -e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_RUN_ID \
+            "$IMAGE" $OVERRIDES | tee train.log
+          {
+            echo "### Training run"
+            echo "- Image: \`$IMAGE\`"
+            echo "- Overrides: \`${OVERRIDES:-none}\`"
+            echo "- Result: \`$(tail -n 1 train.log)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local image
+        if: always()
+        run: |
+          docker rmi "$IMAGE" 2> /dev/null || true
+          docker image prune -f

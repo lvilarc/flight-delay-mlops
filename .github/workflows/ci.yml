@@ -1,19 +1,30 @@
 name: CI
 
+# Pull requests: lint, test and check that both images build and start.
+# Pushes to main: the same, then publish both images to the registry on VM1, tagged with the
+# commit sha (and :main). Later stages (train.yml, deploy) pull these exact images, never rebuild (D-012).
+
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
 
+# A new push to a PR cancels its superseded run. Each run on main gets its own group, so none is
+# cancelled or dropped from the queue and every main commit gets its images.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: localhost:5001                      # Docker registry on VM1 (deploy/vm1/docker-compose.yml)
+  API_IMAGE: localhost:5001/flight-api:${{ github.sha }}
+  TRAIN_IMAGE: localhost:5001/flight-train:${{ github.sha }}
 
 jobs:
   lint:
     name: Lint & Code Style
-    runs-on: self-hosted
+    runs-on: [self-hosted, vm1]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,7 +40,7 @@ jobs:
   test:
     name: Test Suite
     needs: lint
-    runs-on: self-hosted
+    runs-on: [self-hosted, vm1]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,27 +56,61 @@ jobs:
       - name: Run Pytest
         run: uv run --locked pytest
 
-  docker-build:
-    name: Docker Build
+  images:
+    name: Build, Smoke-Test & Publish Images
     needs: test
-    runs-on: self-hosted
+    runs-on: [self-hosted, vm1]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build API Docker container
-        run: docker build -f docker/api.Dockerfile -t flight-api:ci .
+      - name: Build API image
+        run: docker build -f docker/api.Dockerfile -t "$API_IMAGE" .
 
-      - name: Build Training Docker container
+      - name: Build training image
         env:
           GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          docker build -f docker/train.Dockerfile -t flight-train:ci \
+          docker build -f docker/train.Dockerfile -t "$TRAIN_IMAGE" \
             --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
             --build-arg GIT_BRANCH="$GIT_BRANCH" \
             --build-arg GIT_DIRTY="$(test -z "$(git status --porcelain)" && echo false || echo true)" \
             .
 
-      - name: Prune dangling Docker build layers
-        run: docker image prune -f
+      # The tests above run in the runner's environment; these check the images themselves
+      # (system libraries such as libgomp, the installed dependency groups, the entrypoints).
+      - name: Smoke-test API image
+        run: |
+          name="api-smoke-${{ github.run_id }}"
+          docker run -d --name "$name" -p 127.0.0.1::8000 "$API_IMAGE"
+          trap 'docker logs "$name" | tail -n 50; docker rm -f "$name" > /dev/null' EXIT
+          port=$(docker port "$name" 8000/tcp | head -n 1 | cut -d: -f2)
+          docker exec "$name" python -c "import lightgbm, mlflow, sklearn"
+          scripts/smoke_test_api.sh "http://127.0.0.1:$port"
 
+      - name: Smoke-test training image
+        run: docker run --rm "$TRAIN_IMAGE" --help
+
+      - name: Publish images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          for image in "$API_IMAGE" "$TRAIN_IMAGE"; do
+            docker push "$image"
+            latest="${image%:*}:main"
+            docker tag "$image" "$latest"
+            docker push "$latest"
+          done
+          {
+            echo "### Published images"
+            echo "- \`$API_IMAGE\`"
+            echo "- \`$TRAIN_IMAGE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The registry keeps the published images; local copies would only fill VM1's disk.
+      # BuildKit's layer cache is separate from images, so the next build stays fast.
+      - name: Remove local images
+        if: always()
+        run: |
+          docker rmi "$API_IMAGE" "$TRAIN_IMAGE" \
+            "$REGISTRY/flight-api:main" "$REGISTRY/flight-train:main" 2> /dev/null || true
+          docker image prune -f
