@@ -1,8 +1,14 @@
 name: CI
 
-# Pull requests: lint, test and check that both images build and start.
+# Pull requests: lint, test, check that both images build and start, then publish the TRAINING image
+# tagged with the branch's head commit, so the branch can be trained before it is merged (D-019).
 # Pushes to main: the same, then publish both images to the registry on VM1, tagged with the
 # commit sha (and :main). Later stages (train.yml, deploy) pull these exact images, never rebuild (D-012).
+#
+# On a pull request github.sha is GitHub's temporary merge of the branch into main, which nobody can
+# train or check out later. Lint and tests run on that merge (they check the integration); the images
+# are built from the branch's head commit (IMAGE_SHA), which is what train.yml is started on and
+# what MLflow records as git_commit. The two are the same code unless main moved since the push.
 
 on:
   pull_request:
@@ -18,8 +24,9 @@ concurrency:
 
 env:
   REGISTRY: localhost:5001                      # Docker registry on VM1 (deploy/vm1/docker-compose.yml)
-  API_IMAGE: localhost:5001/flight-api:${{ github.sha }}
-  TRAIN_IMAGE: localhost:5001/flight-train:${{ github.sha }}
+  IMAGE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  API_IMAGE: localhost:5001/flight-api:${{ github.event.pull_request.head.sha || github.sha }}
+  TRAIN_IMAGE: localhost:5001/flight-train:${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   lint:
@@ -63,6 +70,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.IMAGE_SHA }}               # the branch's head on a PR, see the top of the file
 
       - name: Build API image
         run: docker build -f docker/api.Dockerfile -t "$API_IMAGE" .
@@ -90,6 +99,20 @@ jobs:
 
       - name: Smoke-test training image
         run: docker run --rm "$TRAIN_IMAGE" --help
+
+      # Only the training image: a branch can be trained (and compared in MLflow) but never deployed.
+      # Its runs are not registered, so they can't become @champion either (train.yml, D-019).
+      - name: Publish training image (pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}        # via env, never ${{ }} inside the script: it is user text
+        run: |
+          docker push "$TRAIN_IMAGE"
+          {
+            echo "### Published training image"
+            echo "- \`$TRAIN_IMAGE\`"
+            echo "- Train it: Actions -> Train -> Run workflow, branch \`$HEAD_REF\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish images
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
