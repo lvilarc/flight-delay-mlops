@@ -194,8 +194,12 @@ class FlightDelayPredictor:
 
     @staticmethod
     def _instances_to_dataframe(instances: list[FlightInstance]) -> pd.DataFrame:
-        """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures."""
-        df = pd.DataFrame([inst.model_dump(exclude={"FL_DATE"}) for inst in instances])
+        """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures.
+
+        FL_DATE is kept (as the ISO text the schema normalizes it to): models with derived features
+        (D-018) read it, and MLflow drops it for models whose signature does not list it.
+        """
+        df = pd.DataFrame([inst.model_dump() for inst in instances])
         for col in INT_COLUMNS:
             if col in df.columns:
                 df[col] = df[col].astype("int64")

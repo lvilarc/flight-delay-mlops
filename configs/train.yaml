@@ -21,6 +21,16 @@ features:
   - DAY_OF_WEEK
   - DAY_OF_MONTH
 
+# Columns built from the history of the training flights (D-018), see src/training/features.py.
+# Strict past: each training row only sees days before its own; the first burn_in_months of the
+# training days are history only (not training rows). Empty blocks = no derived step, as before.
+# All: [ROUTE, ORIGIN_HOUR, DEST_HOUR, CARRIER_ORIGIN, PADDING, TRAFFIC, HOLIDAY, TZ_SHIFT]
+derived:
+  blocks: []
+  smoothing: 20                    # a group's rate starts from 20 flights at the overall share
+  min_flights: 10                  # fewer past flights on a route: SCHED_PADDING is left empty
+  burn_in_months: 2
+
 # Which block in `models` to train. Also the start of the MLflow run name: <model>-<YYYYMMDD-HHMM>.
 model: lgbm
 

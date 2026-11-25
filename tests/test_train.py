@@ -10,7 +10,7 @@ import yaml
 mlflow = pytest.importorskip("mlflow")  # only installed with the train group
 pytest.importorskip("lightgbm")
 
-from src.training import dataset, train
+from src.training import dataset, features, train
 from src.training.labels import CLASSES
 
 
@@ -89,6 +89,21 @@ def test_load_period_keeps_only_its_days_sorted_and_rows_in_cuts_by_day(tmp_path
     assert list(dataset.rows_in(loaded, (date(2022, 1, 10), date(2022, 1, 15))).FL_DATE.dt.day) == [10, 15]
 
 
+def test_history_only_columns_must_be_in_the_role(tmp_path):
+    """Only roles.history_only columns may be loaded beside the features (D-018)."""
+    with pytest.raises(ValueError, match="history_only"):
+        dataset.load_period((date(2022, 1, 1), date(2022, 1, 31)), ["DISTANCE"], tmp_path, ["ARR_TIME"])
+
+
+def test_burn_in_months_are_history_only():
+    """split_burn_in keeps the first months as history and the rest as training rows; none left fails."""
+    days = pd.DataFrame({"FL_DATE": pd.date_range("2022-01-01", "2022-04-30")})
+    prior, rest = train.split_burn_in(days, 2)
+    assert prior.FL_DATE.max() == pd.Timestamp("2022-02-28") and rest.FL_DATE.min() == pd.Timestamp("2022-03-01")
+    with pytest.raises(ValueError, match="no training rows"):
+        train.split_burn_in(days, 4)
+
+
 def test_feature_groups_rejects_columns_that_are_not_allowed():
     """Features changed by an override get the same check as the file (no forbidden columns)."""
     with pytest.raises(ValueError, match="ARR_TIME"):
@@ -121,6 +136,9 @@ def test_row_filter_matches_the_yaml(tmp_path):
 
 # ---------------------------------------------------------------- full run
 
+ALL_BLOCKS = "[" + ", ".join(features.BLOCKS) + "]"
+
+
 def write_fake_month(path, year, month, rng, n=30):
     """One month of fake BTS rows with all three classes, plus a cancelled and a no-delay row to filter out."""
     days = rng.integers(1, 28, n)
@@ -134,6 +152,7 @@ def write_fake_month(path, year, month, rng, n=30):
         "CRS_DEP_TIME": rng.integers(500, 2300, n), "CRS_ARR_TIME": rng.integers(600, 2359, n),
         "CRS_ELAPSED_TIME": rng.uniform(60, 300, n), "DISTANCE": rng.uniform(200, 2500, n),
         "ARR_DELAY": np.where(np.arange(n) == 0, np.nan, delays),
+        "ACTUAL_ELAPSED_TIME": rng.uniform(60, 320, n),
         "CANCELLED": np.where(np.arange(n) == 1, 1.0, 0.0), "DIVERTED": 0.0,
     }).to_csv(path / f"ontime_{year}_{month:02d}.csv", index=False)
 
@@ -175,6 +194,8 @@ def fold_runs(run):
     ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2"],
     ["model=dummy", "split.strategy=blocked"],
     ["model=logreg", "models.logreg.class_weight=balanced", "decision.rule=argmax"],   # as before D-011
+    ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2", f"derived.blocks={ALL_BLOCKS}"],
+    ["model=logreg", f"derived.blocks={ALL_BLOCKS}"],                                   # D-018
 ])
 def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, overrides):
     """A run with folds (expanding by default) logs one nested run per fold and their mean on the parent,
@@ -196,6 +217,9 @@ def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, 
     assert run.data.params["train_start"] == folds[0].data.params["train_start"] == "2022-01-01"
     assert run.data.params["train_end"] == folds[-1].data.params["val_end"]
     assert run.data.params["train_end"] < run.data.params["test_start"]
+    assert run.data.params["derived_blocks"] == next(
+        (o.removeprefix("derived.blocks=[").rstrip("]").replace(" ", "") for o in overrides
+         if o.startswith("derived.blocks=")), "")
     assert_api_can_use_challenger()
 
 
@@ -218,9 +242,13 @@ def test_unknown_split_strategy_fails_before_loading(fake_env):
 
 
 def assert_api_can_use_challenger():
-    """The challenger takes raw columns typed as src/api/schemas.py sends them (int, float, str)."""
+    """The challenger takes raw columns typed as src/api/schemas.py sends them (int, float, str).
+
+    FL_DATE is always sent, as the API does: models with derived features read it, the others ignore it.
+    """
     loaded = mlflow.pyfunc.load_model("models:/flight-delay@challenger")
     request = pd.DataFrame([{
+        "FL_DATE": "2025-05-15",
         "CRS_DEP_TIME": 1015, "CRS_ARR_TIME": 1209, "CRS_ELAPSED_TIME": 114.0, "DISTANCE": 425.0,
         "OP_UNIQUE_CARRIER": "AA", "ORIGIN": "BOS", "DEST": "ATL",    # BOS was never seen in training
         "ORIGIN_STATE_ABR": "MA", "DEST_STATE_ABR": "GA",

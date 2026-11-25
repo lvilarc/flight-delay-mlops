@@ -201,6 +201,18 @@ def log_decision(decision: Mapping[str, Any]) -> None:
     mlflow.log_params({"decision_rule": decision["rule"], "decision_cost": str(decision["cost"])})
 
 
+def log_derived(derived: Mapping[str, Any]) -> None:
+    """The derived feature blocks (D-018) as params, so runs can be filtered by them in the MLflow UI.
+
+    derived_blocks is a comma-separated list ("" when there are none); the other settings are logged
+    only with blocks, since they change nothing without them.
+    """
+    params: dict[str, Any] = {"derived_blocks": ",".join(derived["blocks"])}
+    if derived["blocks"]:
+        params |= {f"derived_{key}": derived[key] for key in ("smoothing", "min_flights", "burn_in_months")}
+    mlflow.log_params(params)
+
+
 def log_config(config: Mapping[str, Any]) -> None:
     """Attach the config the run actually used (configs/train.yaml after overrides) as train.yaml.
 

@@ -18,6 +18,7 @@ from typing import Any
 
 from sklearn.pipeline import Pipeline
 
+from src.training import features
 from src.training.models import dummy, lgbm, logreg
 from src.training.models.base import Classifier, ModelSpec
 
@@ -54,17 +55,28 @@ def build_model(name: str, params: dict[str, Any], seed: int) -> Classifier:
     return estimator(**params, random_state=seed)
 
 
-def build_pipeline(name: str, params: dict[str, Any], seed: int, groups: dict[str, list[str]]) -> Pipeline:
+def build_pipeline(name: str, params: dict[str, Any], seed: int, groups: dict[str, list[str]],
+                   derived: dict[str, Any] | None = None) -> Pipeline:
     """Preprocessing + model in one pipeline, so training and serving transform the inputs the same way.
 
     `groups` are the features grouped as in allowed_features (see dataset.feature_groups).
     A model without preprocessing gets "passthrough": the raw columns reach it unchanged, and the
     pipeline keeps the same two steps for every model.
+
+    `derived` is the `derived` block of configs/train.yaml (D-018). With blocks, a first step adds
+    their columns (and drops FL_DATE); they are numeric, so the preprocessing gets them as numbers.
     """
     model = build_model(name, params, seed)    # checks the name and params first
+    blocks = list(derived["blocks"]) if derived else []
+    if blocks:
+        groups = {**groups, "numeric": [*groups["numeric"], *features.output_columns(blocks)]}
     preprocessing = get_spec(name).preprocessing
     preprocess = "passthrough" if preprocessing is None else preprocessing(groups)
-    return Pipeline([("preprocess", preprocess), ("model", model)])
+    steps: list[tuple[str, Any]] = [("preprocess", preprocess), ("model", model)]
+    if blocks:
+        step = features.DerivedFeatures(blocks, smoothing=derived["smoothing"], min_flights=derived["min_flights"])
+        steps.insert(0, ("derived", step))
+    return Pipeline(steps)
 
 
 def fit_params(name: str, groups: dict[str, list[str]]) -> dict[str, Any]:
