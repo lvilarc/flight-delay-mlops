@@ -225,12 +225,16 @@ def log_confusion_matrix(matrix: Sequence[Sequence[int]], labels: Sequence[str] 
     mlflow.log_text(table.to_csv(), "confusion_matrix.csv")
 
 
-def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[str] = ()) -> int:
+def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[str] = (),
+              register: bool = True) -> int | None:
     """Log the fitted sklearn pipeline, register it and point the challenger alias at it.
 
     MLflow saves sklearn models with skops, which only loads types on an allowlist (safer than pickle).
     `trusted_types` are the extra types this model needs, from its ModelSpec (models/<name>.py).
     Returns the registered model version.
+
+    With register=False (experiments from a branch, D-019) the model is only logged in the run: no
+    new version and challenger is not moved, so it can never be promoted. Returns None then.
     """
     signature = infer_signature(input_example, model.predict(input_example))
     info = log_sklearn_model(
@@ -238,9 +242,11 @@ def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[s
         name="model",
         signature=signature,
         input_example=input_example,
-        registered_model_name=REGISTERED_MODEL,
+        registered_model_name=REGISTERED_MODEL if register else None,
         skops_trusted_types=list(trusted_types),
     )
+    if not register:
+        return None
     version = info.registered_model_version
     if version is None:
         raise RuntimeError(f"The model was logged but not registered as {REGISTERED_MODEL!r}")

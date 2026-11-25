@@ -214,3 +214,16 @@
 - **Why:** Drift says the data changed, not that the model got worse: more flights to Florida in December raise the PSI of `DEST`, but if the model handles them well, retraining is wasted work and may replace a good model with a worse one. Rules in git are reviewed in PRs and survive a rebuilt container.
 - **Status:** Provisional. Numeric limits (error rate, latency, unseen share, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
 - **Owner:** Bernardo (Area D)
+
+## D-019: Train from a branch before merging (2026-11-25)
+- **Context:** Under D-012 only commits on `main` got images, so `train.yml` could only train merged code. An experiment (e.g. the derived features of D-018) then had to be merged before we knew whether it helps, or run by hand on VM1 from a `git pull`, bypassing the image CI tested. The experiment's result is what should decide the merge, not come after it.
+- **Decision:**
+  - **Pull requests publish the training image:** CI on a PR to `main` pushes `flight-train:<head sha>` after lint, tests and the smoke tests pass. The API image is still published only from `main`: a branch can be trained, never deployed.
+  - **Built from the branch's head commit:** on a PR GitHub's `github.sha` is a temporary merge of the branch into `main`. Lint and tests still run on that merge (they check the integration), but the images are built from and tagged with the head commit: the one `train.yml` is started on and that MLflow records as `git_commit`.
+  - **Train any commit that has an image:** Actions → Train → Run workflow, on `main` or on a branch with an open PR.
+  - **Only `main` registers:** `train.yml` reads the branch baked into the image (`GIT_BRANCH`, not the branch picked in the UI, since the `commit` input can name any sha) and passes `--no-register` (new in `train.py`) for any other branch. The run, its fold runs and its model are logged in MLflow as usual, tagged with the branch, but no version is created and `@challenger` doesn't move.
+  - **So a branch can't be promoted:** aliases only point at registered versions, and only `main` runs register. The deploy stage will still check `git_branch == main` before deploying.
+- **How we work with it:** open a PR (a draft while it is an experiment) → CI publishes its training image → run the experiments from Actions → compare the runs in MLflow (filter by `tags.git_branch`) and link them in the PR → merge if the numbers support it, close it if not. Closing a PR whose experiment didn't help is a normal outcome, and the PR keeps the record of why.
+- **Why:** a PR is a proposal, and an ML proposal includes its numbers, so reviewers judge the code and the results together. The gate that matters is what may *serve* (only reviewed code on `main`), not what may *train*.
+- **Trade-off:** every push to a PR adds a ~1 GB image to the registry on VM1. This makes the cleanup job of D-012 more urgent; PR images can be deleted once their PR is closed or merged. A branch run's image is the branch alone: if `main` moved after the push, it differs from what the tests ran on until the branch is updated.
+- **Owner:** Lucas
