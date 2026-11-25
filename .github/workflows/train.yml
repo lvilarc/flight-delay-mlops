@@ -1,13 +1,18 @@
 # Train a model and register it in MLflow (self-hosted runner on VM1, D-010).
 #
-# Pulls the training image that CI built, smoke-tested and published for a commit on main (D-012),
-# and runs it next to the data and the MLflow server on VM1. Nothing is rebuilt here: the image
-# that trains is the one CI validated, and its baked-in commit is what MLflow records.
-# The run registers a new version of `flight-delay` and points @challenger at it; promotion to
-# @champion stays a separate, deliberate step (D-006).
+# Pulls the training image that CI built, smoke-tested and published (D-012), and runs it next to
+# the data and the MLflow server on VM1. Nothing is rebuilt here: the image that trains is the one
+# CI validated, and its baked-in commit is what MLflow records.
 #
-# Start it from GitHub: Actions -> Train -> Run workflow. Optional inputs:
-#   commit    - train an older main commit (default: the latest commit of the chosen branch)
+# Which commits have an image: every commit on main, and the head commit of every push to an open
+# pull request (D-019). A run from main registers a new version of `flight-delay` and points
+# @challenger at it; promotion to @champion stays a separate, deliberate step (D-006). A run from
+# any other branch is an experiment: it is logged in MLflow like any run (tagged with its branch),
+# but not registered, so it can't move @challenger or ever be promoted.
+#
+# Start it from GitHub: Actions -> Train -> Run workflow, on main or on a branch with an open PR.
+# Optional inputs:
+#   commit    - train an older commit (default: the latest commit of the chosen branch)
 #   overrides - config changes, e.g. `model=logreg models.logreg.C=0.1`
 #               (same syntax as python -m src.training.train)
 
@@ -57,10 +62,24 @@ jobs:
       - name: Pull training image
         run: |
           docker pull "$IMAGE" || {
-            echo "::error::$IMAGE is not in the registry. CI publishes images only for commits on main"
-            echo "::error::whose CI run passed: check that $COMMIT is on main and its CI run is green."
+            echo "::error::$IMAGE is not in the registry. CI publishes training images for commits on main"
+            echo "::error::and for the head of each push to an open pull request, once its CI run passed."
+            echo "::error::Check that $COMMIT has a green CI run (a branch needs an open PR to main)."
             exit 1
           }
+
+      # The branch comes from the image (baked in by CI), not from the branch picked in the UI:
+      # the `commit` input can name any sha, and only the image knows which branch built it.
+      - name: Register only from main
+        run: |
+          branch=$(docker run --rm --entrypoint printenv "$IMAGE" GIT_BRANCH || true)   # empty: not main
+          if [[ "$branch" == "main" ]]; then
+            echo "REGISTER_FLAG=" >> "$GITHUB_ENV"
+          else
+            echo "REGISTER_FLAG=--no-register" >> "$GITHUB_ENV"
+            echo "::notice::Image built from branch '$branch': experiment run, the model is not registered."
+          fi
+          echo "BRANCH=$branch" >> "$GITHUB_ENV"
 
       - name: Train
         env:
@@ -72,10 +91,10 @@ jobs:
             -v "$DATA_DIR":/app/data/raw:ro \
             -e MLFLOW_TRACKING_URI \
             -e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_RUN_ID \
-            "$IMAGE" $OVERRIDES | tee train.log
+            "$IMAGE" $REGISTER_FLAG $OVERRIDES | tee train.log
           {
             echo "### Training run"
-            echo "- Image: \`$IMAGE\`"
+            echo "- Image: \`$IMAGE\` (branch \`$BRANCH\`)"
             echo "- Overrides: \`${OVERRIDES:-none}\`"
             echo "- Result: \`$(tail -n 1 train.log)\`"
           } >> "$GITHUB_STEP_SUMMARY"

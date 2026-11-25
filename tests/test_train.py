@@ -235,6 +235,22 @@ def test_calendar_run_is_one_holdout(fake_env):
     assert_api_can_use_challenger()
 
 
+def test_no_register_logs_the_model_but_leaves_the_registry_alone(fake_env):
+    """--no-register (branch experiments, D-019): the run and its model are logged, but no version is
+    created and challenger stays on the version it pointed at."""
+    version = train.main(["model=dummy"])
+    assert train.main(["--no-register", "model=dummy"]) is None
+
+    client = mlflow.MlflowClient()
+    assert int(client.get_model_version_by_alias("flight-delay", "challenger").version) == version
+    assert len(client.search_model_versions("name = 'flight-delay'")) == 1
+    runs = client.search_runs([registered_run(version).info.experiment_id], "tags.mlflow.parentRunId IS NULL",
+                              order_by=["attributes.start_time DESC"])
+    latest = runs[0]
+    assert latest.info.run_id != registered_run(version).info.run_id
+    assert mlflow.pyfunc.load_model(f"runs:/{latest.info.run_id}/model") is not None
+
+
 def test_unknown_split_strategy_fails_before_loading(fake_env):
     """A typo in split.strategy fails with the valid names, before any data is read or run is started."""
     with pytest.raises(ValueError, match="expected one of"):

@@ -144,14 +144,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     """Command line: an optional --config path and any number of key=value overrides."""
     parser = argparse.ArgumentParser(description="Train one model and log it to MLflow.")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="training config (default: configs/train.yaml)")
+    parser.add_argument("--no-register", action="store_true",
+                        help="log the model in the run but do not register it or move challenger "
+                             "(experiments from a branch, D-019)")
     parser.add_argument("overrides", nargs="*", help="key=value changes for this run, e.g. model=logreg")
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int | None:
     """Load the config, measure it on the plan's folds, register the final model, log everything.
 
-    Returns the registered model version.
+    Returns the registered model version, or None with --no-register.
     """
     args = parse_args(argv)
     config = load_config(args.config, args.overrides)
@@ -216,12 +219,13 @@ def main(argv: list[str] | None = None) -> int:
         trusted = [*get_spec(name).skops_trusted_types, decision.TRUSTED_TYPE]
         if config["derived"]["blocks"]:
             trusted.append(features_module.TRUSTED_TYPE)
-        version = tracking.log_model(model, example, trusted)
+        version = tracking.log_model(model, example, trusted, register=not args.no_register)
 
+    registered = ("not registered (--no-register)" if version is None
+                  else f"registered {tracking.REGISTERED_MODEL} v{version} as {tracking.CHALLENGER_ALIAS}")
     spread = f" (std {metrics['expected_cost_std']:.3f} over {len(plan.folds)} folds)" if len(plan.folds) > 1 else ""
     print(f"expected_cost={metrics['expected_cost']:.3f}{spread}, macro_f1={metrics['macro_f1']:.3f}, "
-          f"precision_severe_delay={metrics['precision_severe_delay']:.3f}, "
-          f"registered {tracking.REGISTERED_MODEL} v{version} as {tracking.CHALLENGER_ALIAS}")
+          f"precision_severe_delay={metrics['precision_severe_delay']:.3f}, {registered}")
     return version
 
 
