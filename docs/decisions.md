@@ -179,15 +179,15 @@
 ## D-015: Drift detection (2026-11-09)
 - **Context:** Between label releases, drift is the only signal about the model. Every drift check compares a **reference** with a **current window**, using a **distance** and a **threshold**.
 - **Decision:**
-  - **Distance:** Population Stability Index (PSI) on each of the 12 model features: `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
+  - **Distance:** Population Stability Index (PSI) on 10 of the 12 model features (all but `MONTH` and `DAY_OF_MONTH`, see Reference): `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
   - **Distributions:** share per value for categoricals and calendar features; hour of day (`hhmm // 100 % 24`) for `CRS_DEP_TIME` and `CRS_ARR_TIME`; bins from the reference deciles (open-ended outer bins) for `DISTANCE` and `CRS_ELAPSED_TIME`. Bins come from the reference only, so both sides are cut the same way (`notebooks/02_drift_exploration.ipynb`).
-  - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from.
+  - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from. One reference for the **whole training period**, not one per calendar month. `MONTH` and `DAY_OF_MONTH` are left out of the drift check: in a monthly window their distribution is set by the calendar (every flight has the same `MONTH`, months without a 31st lack that day), so against the whole year they alarm every month (`MONTH` above 8, `DAY_OF_MONTH` up to 0.45) without saying anything about the flights. The model still uses both. For the other 10 features, a same-month reference changes the PSI by at most 0.012 (except the carrier, above 0.1 with both), so it would cost twelve references per model for no gain (`notebooks/02_drift_exploration.ipynb`, question 2).
   - **Prediction drift:** PSI of the predicted class shares, with the **served model's own predicted shares on the test period** as reference (not the true class shares: a cost-sensitive rule predicts fewer delays by design, which would look like permanent drift).
   - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly).
   - **Thresholds:** 0.1 (moderate change, `warning`) and 0.25 (large change, `critical`), the usual values from credit scoring, checked against our data: comparing each month of 2022 with the same month of 2023, every feature stays below 0.025, so normal year-to-year change does not reach 0.1. The one real change in that period, two regional carriers (3% of flights) that stop appearing in 2023, gives a carrier PSI of 0.13 to 0.20, a `warning` (`notebooks/02_drift_exploration.ipynb`, question 1).
 - **Why PSI and not a statistical test (KS, chi-square):** with hundreds of thousands of flights per window, a test calls any tiny difference "significant". PSI measures how big the change is, which is what decides an alert.
 - **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-016) and depends on the binning.
-- **Status:** Thresholds checked with 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
+- **Status:** Thresholds (question 1) and reference (question 2) checked with 2022–2023.
 - **Owner:** Bernardo (Area D)
 
 ## D-016: Subgroup monitoring (2026-11-09)
