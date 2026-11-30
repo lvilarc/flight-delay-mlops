@@ -184,10 +184,10 @@
   - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from.
   - **Prediction drift:** PSI of the predicted class shares, with the **served model's own predicted shares on the test period** as reference (not the true class shares: a cost-sensitive rule predicts fewer delays by design, which would look like permanent drift).
   - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly).
-  - **Thresholds (provisional):** 0.1 (moderate change) and 0.25 (large change), the usual values from credit scoring.
+  - **Thresholds:** 0.1 (moderate change, `warning`) and 0.25 (large change, `critical`), the usual values from credit scoring, checked against our data: comparing each month of 2022 with the same month of 2023, every feature stays below 0.025, so normal year-to-year change does not reach 0.1. The one real change in that period, two regional carriers (3% of flights) that stop appearing in 2023, gives a carrier PSI of 0.13 to 0.20, a `warning` (`notebooks/02_drift_exploration.ipynb`, question 1).
 - **Why PSI and not a statistical test (KS, chi-square):** with hundreds of thousands of flights per window, a test calls any tiny difference "significant". PSI measures how big the change is, which is what decides an alert.
 - **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-016) and depends on the binning.
-- **Status:** Provisional. Thresholds will be calibrated with the natural month-to-month variation in 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
+- **Status:** Thresholds checked with 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
 - **Owner:** Bernardo (Area D)
 
 ## D-016: Subgroup monitoring (2026-11-09)
