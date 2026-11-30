@@ -195,11 +195,11 @@
 - **Decision:**
   - When labels arrive, the D-014 metrics are also computed per `OP_UNIQUE_CARRIER` and per `ORIGIN` (the `monitoring_groups` in `configs/allowed_columns.yaml`).
   - Each subgroup is compared with **its own baseline**: the served model's metric for that subgroup on the test period, logged with the model version in MLflow.
-  - A subgroup is evaluated only if it has at least **N** flights in the window. Smaller groups are shown in the dashboard but cannot raise alerts.
+  - A subgroup is evaluated only if it has at least **N = 200** flights in the window (about 7 a day). Smaller groups are shown in the dashboard but cannot raise alerts. Every carrier is far above it (the smallest has about 5,000 flights a month); for airports, N = 200 keeps 182 of 348 airports and 98% of the flights in a typical month. Below 200 flights an airport's monthly delay rate swings by 11 to 24 percentage points, mostly by chance; from 200 up it swings about 10, close to the 8-9 points that large airports show for real reasons (`notebooks/02_drift_exploration.ipynb`, question 5).
   - Grafana shows a ranking of the subgroups that dropped the most.
 - **Why:** Some airports are naturally harder. Comparing them with the overall metric would flag them forever; comparing each with itself flags only change. The minimum size avoids alerts caused by a handful of unusual flights.
 - **Alternatives rejected:** Merging small groups into "other" (mixes unrelated airports and dilutes a real drop).
-- **Status:** Provisional. N comes from the number of flights per carrier and per airport per month (notebook, question 5); the merging of small groups may be revisited.
+- **Status:** N checked with 2022–2023 (question 5), using the delay rate as a stand-in for the model metric; a metric that weighs `severe_delay` swings more, so 200 is a floor to revisit once real predictions are logged.
 - **Owner:** Bernardo (Area D)
 
 ## D-017: Alerts (2026-11-09)
