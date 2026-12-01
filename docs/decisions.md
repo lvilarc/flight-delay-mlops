@@ -179,15 +179,15 @@
 ## D-015: Drift detection (2026-11-09)
 - **Context:** Between label releases, drift is the only signal about the model. Every drift check compares a **reference** with a **current window**, using a **distance** and a **threshold**.
 - **Decision:**
-  - **Distance:** Population Stability Index (PSI) on each of the 12 model features: `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
+  - **Distance:** Population Stability Index (PSI) on 10 of the 12 model features (all but `MONTH` and `DAY_OF_MONTH`, see Reference): `PSI = Σ (cur − ref) · ln(cur / ref)`, with empty bins replaced by a small epsilon.
   - **Distributions:** share per value for categoricals and calendar features; hour of day (`hhmm // 100 % 24`) for `CRS_DEP_TIME` and `CRS_ARR_TIME`; bins from the reference deciles (open-ended outer bins) for `DISTANCE` and `CRS_ELAPSED_TIME`. Bins come from the reference only, so both sides are cut the same way (`notebooks/02_drift_exploration.ipynb`).
-  - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from.
+  - **Reference:** computed from the training data and logged as an MLflow artifact with each model version, so each served model is compared with the data it learned from. One reference for the **whole training period**, not one per calendar month. `MONTH` and `DAY_OF_MONTH` are left out of the drift check: in a monthly window their distribution is set by the calendar (every flight has the same `MONTH`, months without a 31st lack that day), so against the whole year they alarm every month (`MONTH` above 8, `DAY_OF_MONTH` up to 0.45) without saying anything about the flights. The model still uses both. For the other 10 features, a same-month reference changes the PSI by at most 0.012 (except the carrier, above 0.1 with both), so it would cost twelve references per model for no gain (`notebooks/02_drift_exploration.ipynb`, question 2).
   - **Prediction drift:** PSI of the predicted class shares, with the **served model's own predicted shares on the test period** as reference (not the true class shares: a cost-sensitive rule predicts fewer delays by design, which would look like permanent drift).
-  - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly).
-  - **Thresholds (provisional):** 0.1 (moderate change) and 0.25 (large change), the usual values from credit scoring.
+  - **Unseen categories:** for the 5 categoricals (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE_ABR`, `DEST_STATE_ABR`), the share of flights whose value never appeared in training, as a separate metric (PSI does not show a new airport clearly: one with 0.01% of flights sits at the PSI epsilon). `warning` at 0.1% of the window's flights (about 560 a month), `critical` at 1% (about the size of the smallest carrier); below 0.1% no alert, but the dashboard lists the new values. New values are rare: nothing in 2023 was missing from 2022, and a reference covering only half a year makes two small airports look new (at most 0.012% of flights) (`notebooks/02_drift_exploration.ipynb`, question 3).
+  - **Thresholds:** 0.1 (moderate change, `warning`) and 0.25 (large change, `critical`), the usual values from credit scoring, checked against our data: comparing each month of 2022 with the same month of 2023, every feature stays below 0.025, so normal year-to-year change does not reach 0.1. The one real change in that period, two regional carriers (3% of flights) that stop appearing in 2023, gives a carrier PSI of 0.13 to 0.20, a `warning` (`notebooks/02_drift_exploration.ipynb`, question 1).
 - **Why PSI and not a statistical test (KS, chi-square):** with hundreds of thousands of flights per window, a test calls any tiny difference "significant". PSI measures how big the change is, which is what decides an alert.
 - **Trade-off:** PSI is noisy for small samples (relevant for subgroups, D-016) and depends on the binning.
-- **Status:** Provisional. Thresholds will be calibrated with the natural month-to-month variation in 2022–2023 (notebook, question 1). Whole-year vs same-month reference is pending question 2.
+- **Status:** Thresholds (question 1), reference (question 2) and unseen-category limits (question 3) checked with 2022–2023.
 - **Owner:** Bernardo (Area D)
 
 ## D-016: Subgroup monitoring (2026-11-09)
@@ -195,11 +195,11 @@
 - **Decision:**
   - When labels arrive, the D-014 metrics are also computed per `OP_UNIQUE_CARRIER` and per `ORIGIN` (the `monitoring_groups` in `configs/allowed_columns.yaml`).
   - Each subgroup is compared with **its own baseline**: the served model's metric for that subgroup on the test period, logged with the model version in MLflow.
-  - A subgroup is evaluated only if it has at least **N** flights in the window. Smaller groups are shown in the dashboard but cannot raise alerts.
+  - A subgroup is evaluated only if it has at least **N = 200** flights in the window (about 7 a day). Smaller groups are shown in the dashboard but cannot raise alerts. Every carrier is far above it (the smallest has about 5,000 flights a month); for airports, N = 200 keeps 182 of 348 airports and 98% of the flights in a typical month. Below 200 flights an airport's monthly delay rate swings by 11 to 24 percentage points, mostly by chance; from 200 up it swings about 10, close to the 8-9 points that large airports show for real reasons (`notebooks/02_drift_exploration.ipynb`, question 5).
   - Grafana shows a ranking of the subgroups that dropped the most.
 - **Why:** Some airports are naturally harder. Comparing them with the overall metric would flag them forever; comparing each with itself flags only change. The minimum size avoids alerts caused by a handful of unusual flights.
 - **Alternatives rejected:** Merging small groups into "other" (mixes unrelated airports and dilutes a real drop).
-- **Status:** Provisional. N comes from the number of flights per carrier and per airport per month (notebook, question 5); the merging of small groups may be revisited.
+- **Status:** N checked with 2022–2023 (question 5), using the delay rate as a stand-in for the model metric; a metric that weighs `severe_delay` swings more, so 200 is a floor to revisit once real predictions are logged.
 - **Owner:** Bernardo (Area D)
 
 ## D-017: Alerts (2026-11-09)
@@ -207,12 +207,12 @@
 - **Decision:**
   - **Two levels:** `warning` (look into it) and `critical` (act).
   - **Service** (real time, must hold for 5 minutes before firing, so short spikes are ignored): high 500 error rate, high p95 latency, predictions served by the fallback, log write failures, high 422 rate.
-  - **Model without labels** (each drift window): feature or prediction PSI ≥ 0.1 → `warning`, ≥ 0.25 → `critical`; unseen category share above a limit → `warning`.
+  - **Model without labels** (each drift window): feature or prediction PSI ≥ 0.1 → `warning`, ≥ 0.25 → `critical`; unseen category share ≥ 0.1% → `warning`, ≥ 1% → `critical` (D-015).
   - **Model with labels** (each label release): overall metric or a subgroup metric (with at least N flights) dropping more than a margin from its test baseline.
   - **Drift alone never triggers retraining.** It is an early warning to investigate. Retraining (bonus) is triggered only when the labels confirm that performance dropped.
   - Alert rules are **written in files in the repository** and loaded at startup ("alerts as code"), not created in the Grafana UI.
 - **Why:** Drift says the data changed, not that the model got worse: more flights to Florida in December raise the PSI of `DEST`, but if the model handles them well, retraining is wasted work and may replace a good model with a worse one. Rules in git are reviewed in PRs and survive a rebuilt container.
-- **Status:** Provisional. Numeric limits (error rate, latency, unseen share, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
+- **Status:** Provisional. Numeric limits (error rate, latency, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
 - **Owner:** Bernardo (Area D)
 
 ## D-019: Train from a branch before merging (2026-11-25)
