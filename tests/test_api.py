@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from src.api import model as api_model
 from src.api.main import app
+from src.api.schemas import FlightInstance
 
 client = TestClient(app)
 
@@ -167,6 +168,54 @@ def test_classify_empty_instances_returns_422():
     """An empty instances array must fail validation with HTTP 422."""
     response = client.post("/classify", json={"instances": []})
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------- Prediction source (model or fallback)
+
+
+class _WorkingModel:
+    """Stands in for a loaded model: always predicts class 1."""
+
+    def predict(self, df):
+        return [1] * len(df)
+
+
+class _BrokenModel:
+    """Stands in for a loaded model whose prediction fails."""
+
+    def predict(self, df):
+        raise RuntimeError("model blew up")
+
+
+@pytest.fixture
+def offline_predictor(tmp_path, monkeypatch):
+    """A predictor with no MLflow and no local model, so it starts on the fallback heuristic."""
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MODEL_URI", raising=False)
+    return api_model.FlightDelayPredictor(model_path=str(tmp_path / "no_model"))
+
+
+def test_predict_with_source_without_model_is_fallback(offline_predictor):
+    """With no model loaded, the heuristic answers and says so."""
+    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
+    assert source == "fallback"
+    assert classes == ["on_time"]       # 09:30 departure under the heuristic
+
+
+def test_predict_with_source_with_model_is_model(offline_predictor):
+    """With a working model, the model answers and says so."""
+    offline_predictor.model = _WorkingModel()
+    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)] * 2)
+    assert source == "model"
+    assert classes == ["moderate_delay", "moderate_delay"]
+
+
+def test_predict_with_source_when_model_fails_is_fallback(offline_predictor):
+    """If the loaded model fails, the heuristic answers, and the source says fallback, not model."""
+    offline_predictor.model = _BrokenModel()
+    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
+    assert source == "fallback"
+    assert classes == ["on_time"]
 
 
 # ---------------------------------------------------------------- MLflow serving integration

@@ -1,7 +1,7 @@
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -11,6 +11,9 @@ logger = logging.getLogger(__name__)
 
 # Valid delay categories defined in the assignment
 CLASSES: list[DelayCategory] = ["on_time", "moderate_delay", "severe_delay"]
+
+# Who answered a batch: the loaded model, or the baseline heuristic when there is no model or it failed
+PredictionSource = Literal["model", "fallback"]
 
 DEFAULT_MODEL_NAME = "flight-delay"
 DEFAULT_MODEL_ALIAS = "champion"
@@ -176,21 +179,32 @@ class FlightDelayPredictor:
 
     def predict(self, instances: list[FlightInstance]) -> list[DelayCategory]:
         """Generates predictions for a batch of flight records, preserving input order."""
+        return self.predict_with_source(instances)[0]
+
+    def predict_with_source(
+        self, instances: list[FlightInstance]
+    ) -> tuple[list[DelayCategory], PredictionSource]:
+        """Like predict, and also says who answered: the loaded model or the fallback heuristic.
+
+        The prediction log (D-013) records the source, so fallback answers are never counted
+        as the model's performance. It is returned rather than stored on the predictor, which
+        is shared by all requests: two requests at once would overwrite each other's value.
+        """
         if not instances:
-            return []
+            return [], "model" if self.model is not None else "fallback"
 
         if self.model is not None:
             try:
                 df = self._instances_to_dataframe(instances)
                 raw_preds = self.model.predict(df)
-                return [self._normalize_prediction(p) for p in raw_preds]
+                return [self._normalize_prediction(p) for p in raw_preds], "model"
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     f"Model prediction failed ({e}); falling back to baseline heuristic."
                 )
 
         # Baseline heuristic fallback based on EDA insights (time-of-day delay accumulation)
-        return [self._baseline_predict(inst) for inst in instances]
+        return [self._baseline_predict(inst) for inst in instances], "fallback"
 
     @staticmethod
     def _instances_to_dataframe(instances: list[FlightInstance]) -> pd.DataFrame:
