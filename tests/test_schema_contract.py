@@ -31,6 +31,13 @@ def test_schema_has_no_forbidden_columns():
     assert not SCHEMA_FIELDS & FORBIDDEN, f"forbidden columns in schema: {sorted(SCHEMA_FIELDS & FORBIDDEN)}"
 
 
+def test_history_only_columns_stay_forbidden_inputs():
+    """D-018: a history-only column is averaged over past days, so it must stay forbidden and out of the API."""
+    history_only = set(CONFIG["roles"]["history_only"])
+    assert history_only <= FORBIDDEN, f"history_only but not forbidden: {sorted(history_only - FORBIDDEN)}"
+    assert not history_only & SCHEMA_FIELDS
+
+
 def test_label_is_never_an_input():
     assert CONFIG["target"]["source_column"] not in SCHEMA_FIELDS
 

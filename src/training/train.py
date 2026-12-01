@@ -25,6 +25,7 @@ import pandas as pd
 import yaml
 
 from src.training import dataset, decision, evaluate, splits, tracking
+from src.training import features as features_module
 from src.training.models import build_pipeline, fit_params, get_spec
 from src.training.paths import PROJECT_ROOT
 
@@ -64,24 +65,54 @@ def load_config(path: str | Path, overrides: list[str]) -> dict[str, Any]:
     return config
 
 
+def model_inputs(config: dict[str, Any]) -> list[str]:
+    """The columns the saved model takes: the features, plus FL_DATE when there are derived blocks (D-018)."""
+    return [*config["features"], features_module.DATE] if config["derived"]["blocks"] else list(config["features"])
+
+
+def history_only(config: dict[str, Any]) -> list[str]:
+    """The history-only columns to load: ACTUAL_ELAPSED_TIME when the PADDING block is on."""
+    return [features_module.HISTORY_ONLY] if "PADDING" in config["derived"]["blocks"] else []
+
+
+def split_burn_in(train: pd.DataFrame, months: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The first `months` of `train` (sorted by FL_DATE), kept as history only, and the training rows after.
+
+    Strict past (D-018): the derived columns of a training row come from the days before it, so the
+    first days would have almost none. Their flights feed the history but are not training rows.
+    """
+    cut = train.FL_DATE.iloc[0].normalize() + pd.DateOffset(months=months)
+    first = int(train.FL_DATE.searchsorted(cut))
+    if first == len(train):
+        raise ValueError(f"derived.burn_in_months={months} leaves no training rows in "
+                         f"{train.FL_DATE.iloc[0].date()}..{train.FL_DATE.iloc[-1].date()}")
+    return train.iloc[:first], train.iloc[first:]
+
+
 def fit(config: dict[str, Any], groups: dict[str, list[str]], train: pd.DataFrame) -> tuple[Any, float]:
     """A new model for the config fitted on `train`, and how many seconds the fit took.
 
     The model is the pipeline wrapped with the decision rule (D-011). Each fold and the final model
-    get a new one, so nothing learned in one fold leaks into the next.
+    get a new one, so nothing learned in one fold leaks into the next. With derived blocks (D-018)
+    the burn-in months of `train` are passed as history only, with ACTUAL_ELAPSED_TIME beside X.
     """
-    name = config["model"]
-    pipeline = build_pipeline(name, config["models"][name], config["seed"], groups)
+    name, derived = config["model"], config["derived"]
+    pipeline = build_pipeline(name, config["models"][name], config["seed"], groups, derived)
     model = decision.DecisionClassifier(pipeline, **config["decision"])
+    params = fit_params(name, groups)
+    if derived["blocks"]:
+        prior, train = split_burn_in(train, derived["burn_in_months"])
+        params["derived__prior"] = prior
+        params["derived__actual_elapsed"] = train.get(features_module.HISTORY_ONLY)
     start = time.perf_counter()
-    model.fit(train[config["features"]], train["target"], **fit_params(name, groups))
+    model.fit(train[model_inputs(config)], train["target"], **params)
     return model, time.perf_counter() - start
 
 
 def score(model: Any, config: dict[str, Any], validation: pd.DataFrame) -> tuple[dict[str, float], list[list[int]]]:
     """D-006 and D-011 metrics and the confusion matrix of the model on `validation`."""
     y_true = validation["target"]
-    proba = model.predict_proba(validation[config["features"]])
+    proba = model.predict_proba(validation[model_inputs(config)])
     predicted = model.decide(proba)
     metrics = {
         **evaluate.decision_metrics(y_true, predicted, proba, model.classes_, config["decision"]["cost"]),
@@ -91,7 +122,8 @@ def score(model: Any, config: dict[str, Any], validation: pd.DataFrame) -> tuple
 
 
 def input_example(X: pd.DataFrame) -> pd.DataFrame:
-    """A few rows typed as the API sends them: text for categories, int64 for whole numbers, float64 otherwise.
+    """A few rows typed as the API sends them: text for categories and dates (ISO), int64 for whole numbers,
+    float64 otherwise.
 
     MLflow stores it with the model and derives the input schema from it. The schema is strict
     (it refuses int64 for a float64 column), so these must match src/api/schemas.py.
@@ -101,6 +133,8 @@ def input_example(X: pd.DataFrame) -> pd.DataFrame:
         dtype = example[col].dtype
         if isinstance(dtype, pd.CategoricalDtype):
             example[col] = example[col].astype(str)
+        elif pd.api.types.is_datetime64_any_dtype(dtype):
+            example[col] = example[col].dt.strftime("%Y-%m-%d")      # FL_DATE as the API normalizes it
         else:
             example[col] = example[col].astype("int64" if pd.api.types.is_integer_dtype(dtype) else "float64")
     return example
@@ -133,7 +167,8 @@ def main(argv: list[str] | None = None) -> int | None:
 
     # Check features, params, the decision rule and the split before the slow part (loading the data)
     groups = dataset.feature_groups(features)
-    build_pipeline(name, params, seed, groups)
+    features_module.check(config["derived"]["blocks"], features)
+    build_pipeline(name, params, seed, groups, config["derived"])
     decision.check(config["decision"])
     raw_dir = dataset.RAW_DIR
     split = config["split"]
@@ -141,12 +176,13 @@ def main(argv: list[str] | None = None) -> int | None:
 
     with tracking.start_run(name, raw_dir) as run:
         print(f"Run {run.info.run_name}: loading {plan.development[0]}..{plan.development[1]}...", flush=True)
-        data = dataset.load_period(plan.development, features, raw_dir)
+        data = dataset.load_period(plan.development, features, raw_dir, history_only(config))
         print(f"  {len(data):,} rows, {plan.strategy} split with {len(plan.folds)} fold(s)", flush=True)
 
         tracking.log_params(name, params, seed, features, plan.strategy, len(plan.folds),
                             plan.final_train, plan.validation_span, plan.test)
         tracking.log_decision(config["decision"])
+        tracking.log_derived(config["derived"])
         tracking.log_config(config)
 
         if len(plan.folds) == 1:                    # calendar: one holdout, its model is the one registered
@@ -178,9 +214,11 @@ def main(argv: list[str] | None = None) -> int | None:
 
         tracking.log_metrics(metrics)
         tracking.log_confusion_matrix(matrix)
-        example = input_example(data.filter(items=features))
+        example = input_example(data.filter(items=model_inputs(config)))
         del data                                    # free memory before logging the model
         trusted = [*get_spec(name).skops_trusted_types, decision.TRUSTED_TYPE]
+        if config["derived"]["blocks"]:
+            trusted.append(features_module.TRUSTED_TYPE)
         version = tracking.log_model(model, example, trusted, register=not args.no_register)
 
     registered = ("not registered (--no-register)" if version is None

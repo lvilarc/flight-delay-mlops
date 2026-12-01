@@ -38,6 +38,8 @@ roles:
   monitoring_groups:               # subgroup metrics (assignment, section 3C)
     - OP_UNIQUE_CARRIER            # operating airline
     - ORIGIN                       # origin airport
+  history_only:                    # still forbidden as inputs: only averaged over PAST days (D-018)
+    - ACTUAL_ELAPSED_TIME          # route's mean gate-to-gate time, for SCHED_PADDING
 
 # ----- Features a model may use (each model picks a subset in its training config)
 allowed_features:
