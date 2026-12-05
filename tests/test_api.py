@@ -10,17 +10,28 @@ Verifies requirements from Section 3B of the assignment:
 - Meaningful HTTP 422 error responses for invalid or malformed requests
 """
 
+import json
 from pathlib import Path
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+from src.api import main as api_main
 from src.api import model as api_model
 from src.api.main import app
+from src.api.prediction_log import PredictionLog
 from src.api.schemas import FlightInstance
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def log_dir(tmp_path, monkeypatch):
+    """Every test writes the API's prediction log to its own empty temporary folder, not to logs/."""
+    folder = tmp_path / "prediction_log"
+    monkeypatch.setattr(api_main, "prediction_log", PredictionLog(folder))
+    return folder
 
 VALID_FLIGHT = {
     "FL_DATE": "2025-05-15",
@@ -216,6 +227,65 @@ def test_predict_with_source_when_model_fails_is_fallback(offline_predictor):
     classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
     assert source == "fallback"
     assert classes == ["on_time"]
+
+
+# ---------------------------------------------------------------- Prediction log (D-013)
+
+
+def read_log(folder, kind):
+    """All lines of one kind written in the folder (the file name carries the day and process id)."""
+    return [json.loads(line) for path in folder.glob(f"{kind}-*.jsonl") for line in path.read_text().splitlines()]
+
+
+def test_classify_logs_one_line_per_flight(log_dir):
+    """Each flight served gets a log line with the same prediction the client received."""
+    batch = [{**VALID_FLIGHT, "CRS_DEP_TIME": 800}, {**VALID_FLIGHT, "CRS_DEP_TIME": 1830}]
+    response = client.post("/classify", json={"instances": batch})
+
+    lines = read_log(log_dir, "predictions")
+    assert [line["prediction"] for line in lines] == response.json()["classifications"]
+    assert [line["index"] for line in lines] == [0, 1]
+    assert all(line["source"] == "fallback" for line in lines)      # no model loaded in these tests
+
+
+def test_classify_log_keeps_columns_outside_the_schema(log_dir):
+    """The flight number is dropped by the schema but kept in the log, for the join with the labels."""
+    client.post("/classify", json={"instances": [{**VALID_FLIGHT, "OP_CARRIER_FL_NUM": 1234}]})
+
+    assert read_log(log_dir, "predictions")[0]["record"]["OP_CARRIER_FL_NUM"] == 1234
+
+
+def test_classify_request_id_header_matches_log(log_dir):
+    """The X-Request-ID header points to the log lines of that request."""
+    response = client.post("/classify", json={"instances": [VALID_FLIGHT]})
+
+    assert read_log(log_dir, "predictions")[0]["request_id"] == response.headers["X-Request-ID"]
+
+
+def test_rejected_request_is_logged_apart(log_dir):
+    """A request that fails validation is logged in the rejected file, with its errors."""
+    response = client.post("/classify", json={"instances": [{"FL_DATE": "2025-05-15"}]})
+    assert response.status_code == 422
+
+    rejected = read_log(log_dir, "rejected")
+    assert len(rejected) == 1
+    assert rejected[0]["request_id"] == response.headers["X-Request-ID"]
+    assert "CRS_DEP_TIME" in json.dumps(rejected[0]["errors"])
+    assert read_log(log_dir, "predictions") == []
+
+
+def test_classify_still_answers_when_log_cannot_be_written(tmp_path, monkeypatch):
+    """A broken log folder costs the log line, never the prediction."""
+    not_a_folder = tmp_path / "a_file"
+    not_a_folder.write_text("in the way")
+    broken_log = PredictionLog(not_a_folder)
+    monkeypatch.setattr(api_main, "prediction_log", broken_log)
+
+    response = client.post("/classify", json={"instances": [VALID_FLIGHT]})
+
+    assert response.status_code == 200
+    assert response.json()["classifications"][0] in VALID_CATEGORIES
+    assert broken_log.failures == 1
 
 
 # ---------------------------------------------------------------- MLflow serving integration

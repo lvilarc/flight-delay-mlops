@@ -104,8 +104,12 @@ class PredictionLog:
                 with self.path(kind, when.date()).open("a", encoding="utf-8") as file:
                     file.write(text)
             return True
-        except Exception:                   # any failure: logging must never break a prediction
-            with self._lock:
-                self.failures += 1
-            logger.exception(f"Could not write {len(lines)} line(s) to the {kind} log in {self.directory}")
+        except Exception:  # noqa: BLE001 - any failure: logging must never break a prediction
+            self.record_failure(f"Could not write {len(lines)} line(s) to the {kind} log in {self.directory}")
             return False
+
+    def record_failure(self, message: str) -> None:
+        """Count a lost log entry and report it with the current exception. Call it inside `except`."""
+        with self._lock:
+            self.failures += 1
+        logger.exception(message)
