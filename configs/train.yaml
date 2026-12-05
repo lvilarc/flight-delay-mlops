@@ -56,3 +56,4 @@ split:
   strategy: expanding              # main; blocked = comparison only; calendar = the first fixed holdout
   n_folds: 3                       # expanding and blocked only, at least 2
   test_ratio: 0.15                 # last share of the days, kept for promotion; calendar tests 2023 Jul-Dec
+  data_end: "2023-12-31"            # refuse raw data after this date unless the cutoff is deliberately reviewed

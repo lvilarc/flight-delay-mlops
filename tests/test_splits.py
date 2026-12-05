@@ -62,6 +62,15 @@ def test_calendar_is_the_fixed_holdout():
     assert plan.test == (d("2023-07-01"), d("2023-12-31"))
 
 
+def test_data_cutoff_accepts_approved_period():
+    assert splits.validate_data_cutoff(DAYS, d("2023-12-31")) == DAYS
+
+
+def test_data_cutoff_rejects_newer_raw_data():
+    with pytest.raises(ValueError, match="after configured split.data_end"):
+        splits.validate_data_cutoff((DAYS[0], d("2024-01-31")), d("2023-12-31"))
+
+
 @pytest.mark.parametrize(("strategy", "n_folds", "test_ratio", "message"), [
     ("positional", 3, 0.15, "expected one of"),
     ("expanding", 1, 0.15, "at least 2"),

@@ -10,7 +10,7 @@ import yaml
 mlflow = pytest.importorskip("mlflow")  # only installed with the train group
 pytest.importorskip("lightgbm")
 
-from src.training import dataset, train
+from src.training import dataset, splits, train
 from src.training.labels import CLASSES
 
 
@@ -87,6 +87,8 @@ def test_load_period_keeps_only_its_days_sorted_and_rows_in_cuts_by_day(tmp_path
     loaded = dataset.load_period((date(2022, 1, 3), date(2022, 1, 20)), ["DISTANCE"], tmp_path)
     assert list(loaded.FL_DATE.dt.day) == [3, 3, 10, 15, 20]
     assert list(dataset.rows_in(loaded, (date(2022, 1, 10), date(2022, 1, 15))).FL_DATE.dt.day) == [10, 15]
+    assert {"ARR_DELAY", "CANCELLED", "DIVERTED"}.isdisjoint(loaded.columns)
+    assert "target" in loaded.columns
 
 
 def test_feature_groups_rejects_columns_that_are_not_allowed():
@@ -231,6 +233,38 @@ def test_unknown_split_strategy_fails_before_loading(fake_env):
     """A typo in split.strategy fails with the valid names, before any data is read or run is started."""
     with pytest.raises(ValueError, match="expected one of"):
         train.main(["split.strategy=positional"])
+
+
+def test_training_rejects_raw_data_after_approved_cutoff(fake_env, monkeypatch):
+    """Newer evaluation outcomes must not silently move the temporal split and enter development."""
+    monkeypatch.setattr(dataset, "available_days", lambda raw_dir: (date(2022, 1, 1), date(2024, 1, 31)))
+    monkeypatch.setattr(
+        train.tracking,
+        "start_run",
+        lambda *args, **kwargs: pytest.fail("MLflow run started before checking the data cutoff"),
+    )
+
+    with pytest.raises(ValueError, match="after configured split.data_end"):
+        train.main(["--no-register", "model=dummy"])
+
+
+def test_training_loads_development_only_not_the_test_period(fake_env, monkeypatch):
+    """The held-out period must not be loaded as part of training or fold evaluation."""
+    loaded_periods = []
+    original_load_period = dataset.load_period
+
+    def observe_load(period, features, raw_dir=dataset.RAW_DIR):
+        loaded_periods.append(period)
+        return original_load_period(period, features, raw_dir)
+
+    monkeypatch.setattr(dataset, "load_period", observe_load)
+    available = dataset.available_days(dataset.RAW_DIR)
+    plan = splits.make_plan("expanding", available, n_folds=3, test_ratio=0.15)
+
+    train.main(["--no-register", "model=dummy"])
+
+    assert loaded_periods == [plan.development]
+    assert plan.development[1] < plan.test[0]
 
 
 def assert_api_can_use_challenger():

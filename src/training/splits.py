@@ -56,6 +56,16 @@ class SplitPlan:
         return self.folds[0].validation[0], self.folds[-1].validation[1]
 
 
+def validate_data_cutoff(days: Period, data_end: date) -> Period:
+    """Reject raw data newer than the explicitly approved training cutoff."""
+    if days[1] > data_end:
+        raise ValueError(
+            f"Raw data ends at {days[1]}, after configured split.data_end {data_end}; "
+            "refusing to train on data beyond the approved cutoff"
+        )
+    return days
+
+
 def make_plan(strategy: str, days: Period, n_folds: int, test_ratio: float) -> SplitPlan:
     """The plan for one strategy over the days the raw data covers.
 
