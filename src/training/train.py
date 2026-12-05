@@ -18,6 +18,7 @@ Needs MLFLOW_TRACKING_URI (dev: http://localhost:5000).
 
 import argparse
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +65,11 @@ def load_config(path: str | Path, overrides: list[str]) -> dict[str, Any]:
     return config
 
 
-def fit(config: dict[str, Any], groups: dict[str, list[str]], train: pd.DataFrame) -> tuple[Any, float]:
+def fit(
+    config: dict[str, Any],
+    groups: dict[str, list[str]],
+    train: pd.DataFrame,
+) -> tuple[decision.DecisionClassifier, float]:
     """A new model for the config fitted on `train`, and how many seconds the fit took.
 
     The model is the pipeline wrapped with the decision rule (D-011). Each fold and the final model
@@ -78,7 +83,11 @@ def fit(config: dict[str, Any], groups: dict[str, list[str]], train: pd.DataFram
     return model, time.perf_counter() - start
 
 
-def score(model: Any, config: dict[str, Any], validation: pd.DataFrame) -> tuple[dict[str, float], list[list[int]]]:
+def score(
+    model: decision.DecisionClassifier,
+    config: dict[str, Any],
+    validation: pd.DataFrame,
+) -> tuple[dict[str, float], list[list[int]]]:
     """D-006 and D-011 metrics and the confusion matrix of the model on `validation`."""
     y_true = validation["target"]
     proba = model.predict_proba(validation[config["features"]])
@@ -137,7 +146,11 @@ def main(argv: list[str] | None = None) -> int | None:
     decision.check(config["decision"])
     raw_dir = dataset.RAW_DIR
     split = config["split"]
-    plan = splits.make_plan(split["strategy"], dataset.available_days(raw_dir), split["n_folds"], split["test_ratio"])
+    available = splits.validate_data_cutoff(
+        dataset.available_days(raw_dir),
+        date.fromisoformat(split["data_end"]),
+    )
+    plan = splits.make_plan(split["strategy"], available, split["n_folds"], split["test_ratio"])
 
     with tracking.start_run(name, raw_dir) as run:
         print(f"Run {run.info.run_name}: loading {plan.development[0]}..{plan.development[1]}...", flush=True)
