@@ -1,9 +1,19 @@
-from fastapi import FastAPI, Request, status
+import json
+import uuid
+from datetime import UTC, datetime
+
+from fastapi import BackgroundTasks, FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
-from src.api.model import predictor
-from src.api.schemas import PredictRequest, PredictResponse
+from src.api.model import PredictionSource, predictor
+from src.api.prediction_log import (
+    PredictionLog,
+    build_prediction_lines,
+    build_rejected_line,
+)
+from src.api.schemas import DelayCategory, PredictRequest, PredictResponse
 
 app = FastAPI(
     title="Flight Delay Severity Prediction API",
@@ -14,10 +24,48 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# Records every flight served and every rejected request (D-013), in $PREDICTION_LOG_DIR
+prediction_log = PredictionLog()
+
+
+def log_predictions(
+    body: bytes,
+    classifications: list[DelayCategory],
+    *,
+    source: PredictionSource,
+    request_id: str,
+    served_at: datetime,
+    model_version: str | None,
+    run_id: str | None,
+) -> None:
+    """Background task: one log line per flight, run after the response has been sent.
+
+    The raw body is parsed here, off the response path, to keep the columns the schema drops.
+    Nothing in here can reach the client: any failure is counted by prediction_log.
+    """
+    try:
+        lines = build_prediction_lines(
+            json.loads(body)["instances"],
+            classifications,
+            source=source,
+            request_id=request_id,
+            served_at=served_at,
+            model_version=model_version,
+            run_id=run_id,
+        )
+    except Exception:  # noqa: BLE001 - e.g. a bug of ours: count it, never raise
+        prediction_log.record_failure(f"Could not build the log lines of request {request_id}")
+        return
+    prediction_log.append("predictions", lines, served_at)
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """Returns structured, meaningful error responses for invalid or malformed requests."""
+    """Returns structured, meaningful error responses for invalid or malformed requests.
+
+    The rejected body is also logged (D-013), after the response, to see what clients send
+    that the API does not accept.
+    """
     errors = []
     for err in exc.errors():
         loc = " -> ".join(str(p) for p in err.get("loc", []))
@@ -27,12 +75,22 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "type": err.get("type"),
         })
 
+    request_id = uuid.uuid4().hex
+    received_at = datetime.now(UTC)
+    try:
+        body = await request.body()         # already read by FastAPI to validate it, so cached
+    except Exception:  # noqa: BLE001 - e.g. the client disconnected: log the errors without it
+        body = b""
+    rejected = build_rejected_line(body, errors, request_id=request_id, received_at=received_at)
+
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "error": "Request validation failed",
             "detail": errors,
         },
+        headers={"X-Request-ID": request_id},
+        background=BackgroundTask(prediction_log.append, "rejected", [rejected], received_at),
     )
 
 
@@ -55,14 +113,33 @@ async def health_check():
     tags=["Inference"],
     summary="Predict arrival delay severity for a batch of flights",
 )
-async def classify_flights(payload: PredictRequest) -> PredictResponse:
+async def classify_flights(
+    payload: PredictRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+) -> PredictResponse:
     """Classifies a batch of flight records into arrival delay severity categories.
 
     - **Input:** JSON object containing an `instances` array of raw BTS flight records.
     - **Output:** JSON object containing a `classifications` array with one predicted
       severity category per input record, strictly preserving the original order.
+      The `X-Request-ID` response header identifies the request in the prediction log.
     """
-    classifications = predictor.predict(payload.instances)
+    classifications, source = predictor.predict_with_source(payload.instances)
+
+    request_id = uuid.uuid4().hex
+    response.headers["X-Request-ID"] = request_id
+    background_tasks.add_task(
+        log_predictions,
+        await request.body(),
+        classifications,
+        source=source,
+        request_id=request_id,
+        served_at=datetime.now(UTC),
+        model_version=predictor.model_version,      # read now: the model may be reloaded later
+        run_id=predictor.run_id,
+    )
     return PredictResponse(classifications=classifications)
 
 

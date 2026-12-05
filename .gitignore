@@ -26,3 +26,6 @@ mlruns/
 
 # OS metadata
 .DS_Store
+
+# Prediction log written by the API when run locally (D-013)
+logs/
