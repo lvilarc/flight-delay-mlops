@@ -210,10 +210,7 @@ class FlightDelayPredictor:
     def _instances_to_dataframe(instances: list[FlightInstance]) -> pd.DataFrame:
         """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures."""
         df = pd.DataFrame([inst.model_dump(exclude={"FL_DATE"}) for inst in instances])
-        for col in INT_COLUMNS:
-            if col in df.columns:
-                df[col] = df[col].astype("int64")
-        for col in FLOAT_COLUMNS:
+        for col in INT_COLUMNS + FLOAT_COLUMNS:
             if col in df.columns:
                 df[col] = df[col].astype("float64")
         return df
@@ -224,10 +221,15 @@ class FlightDelayPredictor:
 
         Late-evening flights accumulate upstream delays across the National Airspace System.
         """
+        if instance.CRS_DEP_TIME is None:
+            return "on_time"
+
         dep_hour = instance.CRS_DEP_TIME // 100
 
         # High risk hours: 21:00-24:00 (late night departures have highest severe delay frequency)
         if dep_hour >= 21:
+            if instance.DISTANCE is None:
+                return "moderate_delay"
             return "severe_delay" if instance.DISTANCE > 1200 else "moderate_delay"
         # Moderate risk hours: 17:00-20:59
         elif dep_hour >= 17:

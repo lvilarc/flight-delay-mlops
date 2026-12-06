@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LOG_DIR = "logs"
 
-LogKind = Literal["predictions", "rejected"]
+LogKind = Literal["predictions", "rejected", "labels"]
 
 
 def build_prediction_lines(
@@ -29,6 +29,7 @@ def build_prediction_lines(
     served_at: datetime,
     model_version: str | None,
     run_id: str | None,
+    mode: str = "live",
 ) -> list[dict[str, Any]]:
     """One line per flight: the record as received, next to what was predicted for it.
 
@@ -42,6 +43,7 @@ def build_prediction_lines(
     return [
         {
             "request_id": request_id,
+            "mode": mode,
             "index": index,
             "served_at": served,
             "model_version": model_version,
@@ -61,6 +63,7 @@ def build_rejected_line(
     *,
     request_id: str,
     received_at: datetime,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """One line per rejected request (HTTP 422): what was received and why it failed.
 
@@ -68,19 +71,45 @@ def build_rejected_line(
     """
     return {
         "request_id": request_id,
+        "mode": mode,
         "received_at": received_at.isoformat(),
         "errors": errors,
         "body": body.decode("utf-8", errors="replace"),
     }
 
 
+def build_label_lines(
+    labels: list[str],
+    outcomes: list[dict[str, Any]],
+    *,
+    request_id: str,
+    mode: str,
+    received_at: datetime,
+) -> list[dict[str, Any]]:
+    """One line per delivered outcome, keyed to its prediction by request ID and index."""
+    if len(labels) != len(outcomes):
+        raise ValueError(f"{len(labels)} labels but {len(outcomes)} outcomes")
+    received = received_at.isoformat()
+    return [
+        {
+            "request_id": request_id,
+            "mode": mode,
+            "index": index,
+            "received_at": received,
+            "label": label,
+            "outcome": outcome,
+        }
+        for index, (label, outcome) in enumerate(zip(labels, outcomes))
+    ]
+
+
 class PredictionLog:
     """Appends log lines to one file per day and per process.
 
-    Files are <kind>-YYYY-MM-DD-<pid>.jsonl in `directory` (default: $PREDICTION_LOG_DIR, else
-    logs/). The day is when the API answered and only splits the files; analyses use each
-    flight's FL_DATE. One file per process, so several Uvicorn workers never share a file; the
-    lock keeps two requests of the same process from mixing their lines.
+    Files are <kind>[-<mode>]-YYYY-MM-DD-<pid>.jsonl in `directory` (default:
+    $PREDICTION_LOG_DIR, else logs/). The day is when the API answered and only splits the files;
+    analyses use each flight's FL_DATE. One file per process, so several Uvicorn workers never
+    share a file; the lock keeps two requests of the same process from mixing their lines.
 
     A failed write never reaches the caller, since the prediction was already answered: it is
     logged and counted in `failures` (exported to Prometheus with D-014).
@@ -91,17 +120,27 @@ class PredictionLog:
         self.failures = 0
         self._lock = threading.Lock()
 
-    def path(self, kind: LogKind, day: date) -> Path:
-        """The file that holds the lines of this kind written on this day by this process."""
-        return self.directory / f"{kind}-{day.isoformat()}-{os.getpid()}.jsonl"
+    def path(self, kind: LogKind, day: date, mode: str | None = None) -> Path:
+        """Return the daily file for this kind and, when provided, leaderboard mode."""
+        if mode not in (None, "live", "sandbox"):
+            raise ValueError(f"Unsupported leaderboard mode: {mode!r}")
+        mode_part = f"-{mode}" if mode is not None else ""
+        return self.directory / f"{kind}{mode_part}-{day.isoformat()}-{os.getpid()}.jsonl"
 
-    def append(self, kind: LogKind, lines: list[dict[str, Any]], when: datetime) -> bool:
+    def append(
+        self,
+        kind: LogKind,
+        lines: list[dict[str, Any]],
+        when: datetime,
+        *,
+        mode: str | None = None,
+    ) -> bool:
         """Append the lines in one write. Returns False (and counts a failure) if it fails."""
         try:
             text = "".join(json.dumps(line, default=str) + "\n" for line in lines)
             with self._lock:
                 self.directory.mkdir(parents=True, exist_ok=True)
-                with self.path(kind, when.date()).open("a", encoding="utf-8") as file:
+                with self.path(kind, when.date(), mode).open("a", encoding="utf-8") as file:
                     file.write(text)
             return True
         except Exception:  # noqa: BLE001 - any failure: logging must never break a prediction

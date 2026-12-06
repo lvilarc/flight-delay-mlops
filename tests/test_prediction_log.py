@@ -4,8 +4,11 @@ import json
 import os
 from datetime import UTC, datetime
 
+import pytest
+
 from src.api.prediction_log import (
     PredictionLog,
+    build_label_lines,
     build_prediction_lines,
     build_rejected_line,
 )
@@ -66,6 +69,49 @@ def test_record_keeps_columns_outside_the_schema():
     assert two_lines()[0]["record"]["OP_CARRIER_FL_NUM"] == 1234
 
 
+def test_prediction_lines_include_mode():
+    lines = build_prediction_lines(
+        [FLIGHT_WN],
+        ["on_time"],
+        source="model",
+        request_id="req-sandbox",
+        served_at=SERVED_AT,
+        model_version="3",
+        run_id="run-abc",
+        mode="sandbox",
+    )
+
+    assert lines[0]["mode"] == "sandbox"
+
+
+def test_label_lines_preserve_join_keys_and_order():
+    lines = build_label_lines(
+        ["on_time", "severe_delay"],
+        [{"ARR_DELAY": -1.0}, {"ARR_DELAY": 90.0}],
+        request_id="req-1",
+        mode="live",
+        received_at=SERVED_AT,
+    )
+
+    assert [(line["request_id"], line["mode"], line["index"]) for line in lines] == [
+        ("req-1", "live", 0),
+        ("req-1", "live", 1),
+    ]
+    assert [line["label"] for line in lines] == ["on_time", "severe_delay"]
+    assert [line["outcome"] for line in lines] == [{"ARR_DELAY": -1.0}, {"ARR_DELAY": 90.0}]
+
+
+def test_label_lines_reject_mismatched_counts():
+    with pytest.raises(ValueError, match="labels but .* outcomes"):
+        build_label_lines(
+            ["on_time"],
+            [{}, {}],
+            request_id="req-1",
+            mode="live",
+            received_at=SERVED_AT,
+        )
+
+
 def test_rejected_line_keeps_body_as_text():
     """A rejected body may not even be JSON, so it is kept as text, next to the errors."""
     line = build_rejected_line(
@@ -107,6 +153,17 @@ def test_rejected_go_to_their_own_file(tmp_path):
 
     assert log.path("rejected", SERVED_AT.date()).is_file()
     assert not log.path("predictions", SERVED_AT.date()).exists()
+
+
+def test_modes_are_written_to_separate_files(tmp_path):
+    log = PredictionLog(tmp_path)
+    line = two_lines()[0]
+
+    assert log.append("predictions", [line], SERVED_AT, mode="sandbox") is True
+    assert log.append("predictions", [line], SERVED_AT, mode="live") is True
+
+    assert log.path("predictions", SERVED_AT.date(), "sandbox").is_file()
+    assert log.path("predictions", SERVED_AT.date(), "live").is_file()
 
 
 def test_failed_write_is_counted_not_raised(tmp_path):

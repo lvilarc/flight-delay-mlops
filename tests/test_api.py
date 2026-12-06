@@ -65,6 +65,7 @@ def test_root_endpoint_returns_service_metadata():
     data = response.json()
     assert data["service"] == "Flight Delay Severity Prediction API"
     assert data["docs_url"] == "/docs"
+    assert data["labels_url"] == "/labels"
 
 
 def test_classify_single_instance():
@@ -229,6 +230,50 @@ def test_predict_with_source_when_model_fails_is_fallback(offline_predictor):
     assert classes == ["on_time"]
 
 
+def test_predictor_handles_null_features(offline_predictor):
+    flight = {
+        **VALID_FLIGHT,
+        "FL_DATE": None,
+        "CRS_DEP_TIME": None,
+        "CRS_ARR_TIME": None,
+        "CRS_ELAPSED_TIME": None,
+        "DISTANCE": None,
+        "OP_UNIQUE_CARRIER": None,
+        "ORIGIN": None,
+        "DEST": None,
+    }
+
+    classes, source = offline_predictor.predict_with_source([FlightInstance(**flight)])
+
+    assert source == "fallback"
+    assert classes == ["on_time"]
+
+
+def test_classify_accepts_null_pre_departure_fields(offline_predictor, monkeypatch, log_dir):
+    monkeypatch.setattr(api_main, "predictor", offline_predictor)
+    flight = {
+        **VALID_FLIGHT,
+        "FL_DATE": None,
+        "CRS_DEP_TIME": None,
+        "CRS_ARR_TIME": None,
+        "CRS_ELAPSED_TIME": None,
+        "DISTANCE": None,
+        "OP_UNIQUE_CARRIER": None,
+        "ORIGIN": None,
+        "DEST": None,
+        "TAIL_NUM": None,
+    }
+
+    response = client.post(
+        "/classify",
+        json={"request_id": "nullable-flight", "mode": "live", "instances": [flight]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["classifications"] == ["on_time"]
+    assert read_log(log_dir, "predictions")[0]["record"]["TAIL_NUM"] is None
+
+
 # ---------------------------------------------------------------- Prediction log (D-013)
 
 
@@ -262,6 +307,22 @@ def test_classify_request_id_header_matches_log(log_dir):
     assert read_log(log_dir, "predictions")[0]["request_id"] == response.headers["X-Request-ID"]
 
 
+def test_classify_uses_leaderboard_request_id_and_separates_sandbox(log_dir):
+    request_id = "leaderboard-request-1"
+    response = client.post(
+        "/classify",
+        json={"request_id": request_id, "mode": "sandbox", "instances": [VALID_FLIGHT]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == request_id
+    line = read_log(log_dir, "predictions")[0]
+    assert line["request_id"] == request_id
+    assert line["mode"] == "sandbox"
+    assert list(log_dir.glob("predictions-sandbox-*.jsonl"))
+    assert not list(log_dir.glob("predictions-live-*.jsonl"))
+
+
 def test_rejected_request_is_logged_apart(log_dir):
     """A request that fails validation is logged in the rejected file, with its errors."""
     response = client.post("/classify", json={"instances": [{"FL_DATE": "2025-05-15"}]})
@@ -272,6 +333,82 @@ def test_rejected_request_is_logged_apart(log_dir):
     assert rejected[0]["request_id"] == response.headers["X-Request-ID"]
     assert "CRS_DEP_TIME" in json.dumps(rejected[0]["errors"])
     assert read_log(log_dir, "predictions") == []
+
+
+def test_rejected_request_preserves_leaderboard_metadata(log_dir):
+    request_id = "invalid-sandbox-request"
+    response = client.post(
+        "/classify",
+        json={
+            "request_id": request_id,
+            "mode": "sandbox",
+            "instances": [{"FL_DATE": "2025-05-15"}],
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == request_id
+    rejected = read_log(log_dir, "rejected")
+    assert rejected[0]["request_id"] == request_id
+    assert rejected[0]["mode"] == "sandbox"
+    assert list(log_dir.glob("rejected-sandbox-*.jsonl"))
+
+
+def test_labels_are_persisted_by_request_id_mode_and_index(log_dir):
+    request_id = "leaderboard-request-2"
+    payload = {
+        "request_id": request_id,
+        "mode": "sandbox",
+        "labels": ["on_time", "severe_delay"],
+        "outcomes": [
+            {"ARR_DELAY": -5.0, "DEP_DELAY": 0.0},
+            {"ARR_DELAY": 75.0, "CARRIER_DELAY": None},
+        ],
+    }
+
+    response = client.post("/labels", json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "received"}
+    lines = read_log(log_dir, "labels")
+    assert [line["request_id"] for line in lines] == [request_id, request_id]
+    assert [line["mode"] for line in lines] == ["sandbox", "sandbox"]
+    assert [line["index"] for line in lines] == [0, 1]
+    assert [line["label"] for line in lines] == payload["labels"]
+    assert [line["outcome"] for line in lines] == payload["outcomes"]
+    assert list(log_dir.glob("labels-sandbox-*.jsonl"))
+    assert not list(log_dir.glob("labels-live-*.jsonl"))
+
+
+def test_labels_with_mismatched_counts_are_rejected(log_dir):
+    response = client.post(
+        "/labels",
+        json={
+            "request_id": "mismatched-labels",
+            "mode": "live",
+            "labels": ["on_time"],
+            "outcomes": [{}, {}],
+        },
+    )
+
+    assert response.status_code == 422
+    assert read_log(log_dir, "labels") == []
+
+
+def test_labels_return_retryable_error_when_persistence_fails(tmp_path, monkeypatch):
+    not_a_folder = tmp_path / "a_file"
+    not_a_folder.write_text("in the way")
+    monkeypatch.setattr(api_main, "prediction_log", PredictionLog(not_a_folder))
+    payload = {
+        "request_id": "labels-retry",
+        "mode": "live",
+        "labels": ["on_time"],
+        "outcomes": [{"ARR_DELAY": 2.0}],
+    }
+
+    response = client.post("/labels", json=payload)
+
+    assert response.status_code == 503
 
 
 def test_classify_still_answers_when_log_cannot_be_written(tmp_path, monkeypatch):

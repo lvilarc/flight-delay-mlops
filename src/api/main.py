@@ -2,7 +2,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import BackgroundTasks, FastAPI, Request, Response, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
@@ -10,10 +10,16 @@ from starlette.background import BackgroundTask
 from src.api.model import PredictionSource, predictor
 from src.api.prediction_log import (
     PredictionLog,
+    build_label_lines,
     build_prediction_lines,
     build_rejected_line,
 )
-from src.api.schemas import DelayCategory, PredictRequest, PredictResponse
+from src.api.schemas import (
+    DelayCategory,
+    LabelsRequest,
+    PredictRequest,
+    PredictResponse,
+)
 
 app = FastAPI(
     title="Flight Delay Severity Prediction API",
@@ -34,6 +40,7 @@ def log_predictions(
     *,
     source: PredictionSource,
     request_id: str,
+    mode: str,
     served_at: datetime,
     model_version: str | None,
     run_id: str | None,
@@ -49,6 +56,7 @@ def log_predictions(
             classifications,
             source=source,
             request_id=request_id,
+            mode=mode,
             served_at=served_at,
             model_version=model_version,
             run_id=run_id,
@@ -56,7 +64,7 @@ def log_predictions(
     except Exception:  # noqa: BLE001 - e.g. a bug of ours: count it, never raise
         prediction_log.record_failure(f"Could not build the log lines of request {request_id}")
         return
-    prediction_log.append("predictions", lines, served_at)
+    prediction_log.append("predictions", lines, served_at, mode=mode)
 
 
 @app.exception_handler(RequestValidationError)
@@ -75,13 +83,19 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "type": err.get("type"),
         })
 
-    request_id = uuid.uuid4().hex
     received_at = datetime.now(UTC)
     try:
         body = await request.body()         # already read by FastAPI to validate it, so cached
     except Exception:  # noqa: BLE001 - e.g. the client disconnected: log the errors without it
         body = b""
-    rejected = build_rejected_line(body, errors, request_id=request_id, received_at=received_at)
+    request_id, mode = _request_metadata(body)
+    rejected = build_rejected_line(
+        body,
+        errors,
+        request_id=request_id,
+        mode=mode,
+        received_at=received_at,
+    )
 
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -90,8 +104,31 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "detail": errors,
         },
         headers={"X-Request-ID": request_id},
-        background=BackgroundTask(prediction_log.append, "rejected", [rejected], received_at),
+        background=BackgroundTask(
+            prediction_log.append,
+            "rejected",
+            [rejected],
+            received_at,
+            mode=mode,
+        ),
     )
+
+
+def _request_metadata(body: bytes) -> tuple[str, str | None]:
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {}
+
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        request_id = uuid.uuid4().hex
+    mode = payload.get("mode")
+    if mode not in ("live", "sandbox"):
+        mode = None
+    return request_id, mode
 
 
 @app.get("/health", status_code=status.HTTP_200_OK, tags=["System"])
@@ -128,7 +165,8 @@ async def classify_flights(
     """
     classifications, source = predictor.predict_with_source(payload.instances)
 
-    request_id = uuid.uuid4().hex
+    request_id = payload.request_id or uuid.uuid4().hex
+    mode = payload.mode
     response.headers["X-Request-ID"] = request_id
     background_tasks.add_task(
         log_predictions,
@@ -136,11 +174,36 @@ async def classify_flights(
         classifications,
         source=source,
         request_id=request_id,
+        mode=mode,
         served_at=datetime.now(UTC),
         model_version=predictor.model_version,      # read now: the model may be reloaded later
         run_id=predictor.run_id,
     )
     return PredictResponse(classifications=classifications)
+
+
+@app.post(
+    "/labels",
+    status_code=status.HTTP_200_OK,
+    tags=["Monitoring"],
+    summary="Receive post-flight labels from the leaderboard",
+)
+async def receive_labels(payload: LabelsRequest) -> dict[str, str]:
+    """Persist labels so they can be joined to predictions using request ID and flight index."""
+    received_at = datetime.now(UTC)
+    lines = build_label_lines(
+        payload.labels,
+        payload.outcomes,
+        request_id=payload.request_id,
+        mode=payload.mode,
+        received_at=received_at,
+    )
+    if not prediction_log.append("labels", lines, received_at, mode=payload.mode):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not persist leaderboard labels; delivery may be retried",
+        )
+    return {"status": "received"}
 
 
 @app.get("/", tags=["System"])
@@ -152,4 +215,5 @@ async def root():
         "docs_url": "/docs",
         "health_url": "/health",
         "classify_url": "/classify",
+        "labels_url": "/labels",
     }

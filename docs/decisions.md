@@ -156,6 +156,8 @@
 - **Context:** Labels arrive only after each evaluation round, when the professor releases them. To monitor the model we must keep, for every flight we answered, what we received and what we predicted, so it can later be joined with its label. Prometheus keeps only aggregated time series, not individual flights.
 - **Decision:**
   - The API writes **one JSON line per flight** (JSONL) with: the **raw record as received**, including columns the schema ignores (e.g. `OP_CARRIER_FL_NUM`, `TAIL_NUM`, needed for the join), `request_id`, the flight's index in the batch, `served_at`, `model_version` and `run_id`, `source` (`model` or `fallback`), the predicted class and, when the model provides them, the class probabilities (mapped by the model's `classes_`, not by position).
+  - **Update (2026-12-05):** `request_id` now uses the leaderboard's request identifier, and prediction, rejection and label records include `mode` (`live` or `sandbox`). Files are separated by mode so sandbox traffic cannot be accidentally included in live monitoring.
+  - **Update (2026-12-05):** `POST /labels` writes one JSON line per outcome with the matching `request_id`, `mode`, index, true class label and raw post-flight outcome. The index preserves the pairing between labels and flights in the original batch.
   - The raw body is captured separately; the schema keeps `extra="ignore"`, so validation does not change.
   - Plain text files on a VM2 volume, one file per day and per worker (no write conflicts between Uvicorn workers). Rejected requests (422) go to a separate file.
   - The line is written **after** the response is built. A logging failure never breaks a prediction; it is counted as a metric instead (D-014) and alerted on (D-017).
@@ -164,7 +166,7 @@
 - **Why:** JSONL is append-only, needs no database, and is read directly by pandas in the monitoring job. Logging the raw record (not only the 12 features) keeps the join key and lets us study columns the current model does not use. Writing after the response keeps logging off the latency path.
 - **Alternatives rejected:** A database (one more service to run and back up for an append-only log); logging only the validated features (loses the flight number, so the join becomes ambiguous).
 - **Trade-off:** Files grow without limit and need rotation or cleanup; logging the raw record stores more than the model needs.
-- **Status:** Design for the checkpoint; the change in `src/api` will be made by Bernardo and explained to João (Area C).
+- **Update (2026-12-05):** Implemented in `src/api` and validated with tests and VM3 smoke checks. The professor's leaderboard site has since confirmed the endpoint is working.
 - **Owner:** Bernardo (Area D)
 
 ## D-014: What we measure (2026-11-09)
@@ -227,3 +229,16 @@
 - **Why:** a PR is a proposal, and an ML proposal includes its numbers, so reviewers judge the code and the results together. The gate that matters is what may *serve* (only reviewed code on `main`), not what may *train*.
 - **Trade-off:** every push to a PR adds a ~1 GB image to the registry on VM1. This makes the cleanup job of D-012 more urgent; PR images can be deleted once their PR is closed or merged. A branch run's image is the branch alone: if `main` moved after the push, it differs from what the tests ran on until the branch is updated.
 - **Owner:** Lucas
+
+## D-020: Bootstrap leaderboard API on VM3 with transferred artifacts (2026-12-05)
+- **Context:** The existing API container on VM3 served port 8000 but had no model mounted and used the heuristic fallback. The leaderboard contract requires `/classify` and `/labels`, with the API available on port 8080. The VM1 registry was bound to localhost and could not be reached by VM3, so the registry-based delivery described in D-012 was not available for this deployment.
+- **Decision:**
+  - Build the API image locally as `flight-api:leaderboard-contract`, export it with `docker save`, and transfer the archive to VM3 (`10.17.0.233`) over SCP. Load it there with `docker load`; do not rebuild the image on VM3.
+  - Export the `flight-delay` champion model (version 9 at deployment time) from MLflow on VM1 (`10.17.0.150`), include `.model_version`, archive it, and transfer it to VM3 using `scp -3` through the operator's workstation.
+  - Deploy `deploy/vm3/docker-compose.yml` on VM3. It mounts `/opt/flight-delay-mlops/model` read-only at `/app/artifacts/model`, persists logs under `/opt/flight-delay-mlops/logs`, and publishes container port 8000 as host port 8080.
+  - Run the new `flight-api-leaderboard` container alongside the existing port-8000 service during validation; the Compose configuration uses `pull_policy: never` and a distinct container name.
+- **Why:** This enables the leaderboard API and its champion model to be deployed without exposing VM1's local-only registry or interrupting the existing service.
+- **Trade-off:** This manual transfer was only a bootstrap to get the leaderboard endpoint running; it is not the intended process for future releases. It depends on an operator, SCP, and a workstation, so updates can be missed or deployed inconsistently.
+- **Future implementation (TODO):** Automate image build, test, publication and deployment, and automate delivery of the promoted MLflow model to VM3. Use a secure registry reachable by VM3 or a deploy-only runner on VM3; pin and verify artifact versions, run health/contract checks after deployment, and provide a rollback path. Do not expose an unauthenticated registry to make this work.
+- **Status:** Deployed on VM3. `/health` confirmed `model_loaded: true` and model version `9`; smoke requests to `/classify` and `/labels` returned HTTP 200. The professor's leaderboard site has since confirmed the endpoint is working.
+- **Owner:** Miguel
