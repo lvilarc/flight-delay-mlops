@@ -38,7 +38,7 @@ def log_predictions(
     body: bytes,
     classifications: list[DelayCategory],
     *,
-    source: PredictionSource,
+    sources: list[PredictionSource],
     request_id: str,
     mode: str,
     served_at: datetime,
@@ -54,7 +54,7 @@ def log_predictions(
         lines = build_prediction_lines(
             json.loads(body)["instances"],
             classifications,
-            source=source,
+            sources=sources,
             request_id=request_id,
             mode=mode,
             served_at=served_at,
@@ -163,7 +163,7 @@ async def classify_flights(
       severity category per input record, strictly preserving the original order.
       The `X-Request-ID` response header identifies the request in the prediction log.
     """
-    classifications, source = predictor.predict_with_source(payload.instances)
+    classifications, sources = predictor.predict_with_source(payload.instances)
 
     request_id = payload.request_id or uuid.uuid4().hex
     mode = payload.mode
@@ -172,7 +172,7 @@ async def classify_flights(
         log_predictions,
         await request.body(),
         classifications,
-        source=source,
+        sources=sources,
         request_id=request_id,
         mode=mode,
         served_at=datetime.now(UTC),

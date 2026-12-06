@@ -209,25 +209,98 @@ def offline_predictor(tmp_path, monkeypatch):
 
 def test_predict_with_source_without_model_is_fallback(offline_predictor):
     """With no model loaded, the heuristic answers and says so."""
-    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
-    assert source == "fallback"
+    classes, sources = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
+    assert sources == ["fallback"]
     assert classes == ["on_time"]       # 09:30 departure under the heuristic
 
 
 def test_predict_with_source_with_model_is_model(offline_predictor):
     """With a working model, the model answers and says so."""
     offline_predictor.model = _WorkingModel()
-    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)] * 2)
-    assert source == "model"
+    classes, sources = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)] * 2)
+    assert sources == ["model", "model"]
     assert classes == ["moderate_delay", "moderate_delay"]
 
 
 def test_predict_with_source_when_model_fails_is_fallback(offline_predictor):
     """If the loaded model fails, the heuristic answers, and the source says fallback, not model."""
     offline_predictor.model = _BrokenModel()
-    classes, source = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
-    assert source == "fallback"
+    classes, sources = offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
+    assert sources == ["fallback"]
     assert classes == ["on_time"]
+
+
+class _RecordingModel(_WorkingModel):
+    """A working model that keeps the DataFrame it was given."""
+
+    def predict(self, df):
+        self.seen = df
+        return super().predict(df)
+
+
+def test_only_the_flight_with_a_missing_feature_falls_back(offline_predictor):
+    """One null in a batch sends that flight to the heuristic; the others still go to the model."""
+    offline_predictor.model = _RecordingModel()
+    batch = [FlightInstance(**VALID_FLIGHT), FlightInstance(**{**VALID_FLIGHT, "DISTANCE": None}),
+             FlightInstance(**VALID_FLIGHT)]
+
+    classes, sources = offline_predictor.predict_with_source(batch)
+
+    assert sources == ["model", "fallback", "model"]
+    assert classes == ["moderate_delay", "on_time", "moderate_delay"]
+    assert len(offline_predictor.model.seen) == 2           # the model never sees the null
+
+
+def test_whole_numbers_reach_the_model_as_int64(offline_predictor):
+    """The model's input schema wants int64 for whole numbers: float64 makes MLflow refuse the batch."""
+    offline_predictor.model = _RecordingModel()
+    offline_predictor.predict_with_source([FlightInstance(**VALID_FLIGHT)])
+
+    dtypes = offline_predictor.model.seen.dtypes
+    assert all(dtypes[col] == "int64" for col in api_model.INT_COLUMNS)
+    assert all(dtypes[col] == "float64" for col in api_model.FLOAT_COLUMNS)
+
+
+def test_mlflow_model_saved_like_training_answers(tmp_path, monkeypatch):
+    """End to end with a real MLflow model whose input schema comes from training's input_example.
+
+    The fake models above accept any DataFrame; MLflow checks every column type. A type the
+    API sends that differs from training makes MLflow refuse the batch, the API fall back,
+    and the client still get HTTP 200, so only the source shows it.
+    """
+    import mlflow
+    from mlflow.models import infer_signature
+
+    from src.training.train import input_example
+
+    # One flight typed as src/training/dataset.py reads the CSVs, then as training logs the example
+    features = pd.DataFrame([FlightInstance(**VALID_FLIGHT).model_dump(exclude={"FL_DATE"})])
+    for col in features.columns:
+        if col in api_model.INT_COLUMNS:
+            features[col] = features[col].astype("int16")
+        elif col in api_model.FLOAT_COLUMNS:
+            features[col] = features[col].astype("float32")
+        else:
+            features[col] = features[col].astype("category")
+    example = input_example(features)
+
+    class _AlwaysSevere(mlflow.pyfunc.PythonModel):
+        def predict(self, context, model_input, params=None):
+            return [2] * len(model_input)
+
+    model_dir = tmp_path / "model"
+    mlflow.pyfunc.save_model(str(model_dir), python_model=_AlwaysSevere(),
+                             signature=infer_signature(example, [2]), input_example=example)
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MODEL_URI", raising=False)
+    predictor = api_model.FlightDelayPredictor(model_path=str(model_dir))
+    assert predictor.is_loaded()
+
+    batch = [FlightInstance(**VALID_FLIGHT), FlightInstance(**{**VALID_FLIGHT, "CRS_DEP_TIME": None})]
+    classes, sources = predictor.predict_with_source(batch)
+
+    assert sources == ["model", "fallback"]
+    assert classes[0] == "severe_delay"
 
 
 def test_predictor_handles_null_features(offline_predictor):
@@ -243,9 +316,9 @@ def test_predictor_handles_null_features(offline_predictor):
         "DEST": None,
     }
 
-    classes, source = offline_predictor.predict_with_source([FlightInstance(**flight)])
+    classes, sources = offline_predictor.predict_with_source([FlightInstance(**flight)])
 
-    assert source == "fallback"
+    assert sources == ["fallback"]
     assert classes == ["on_time"]
 
 

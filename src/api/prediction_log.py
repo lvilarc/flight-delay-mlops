@@ -24,7 +24,7 @@ def build_prediction_lines(
     records: list[dict[str, Any]],
     classes: list[str],
     *,
-    source: str,
+    sources: list[str],
     request_id: str,
     served_at: datetime,
     model_version: str | None,
@@ -33,12 +33,14 @@ def build_prediction_lines(
 ) -> list[dict[str, Any]]:
     """One line per flight: the record as received, next to what was predicted for it.
 
-    records[i] and classes[i] are the same flight: the API answers in the order it received.
+    records[i], classes[i] and sources[i] are the same flight: the API answers in the order it
+    received. The source is per flight, since a flight with a missing feature is answered by the
+    fallback while the rest of its batch goes to the model.
     The record is the raw one, before validation, so it keeps the columns the schema drops
-    (e.g. OP_CARRIER_FL_NUM, needed to join with the labels).
+    (e.g. OP_CARRIER_FL_NUM).
     """
-    if len(records) != len(classes):
-        raise ValueError(f"{len(records)} records but {len(classes)} predictions")
+    if not len(records) == len(classes) == len(sources):
+        raise ValueError(f"{len(records)} records, {len(classes)} predictions, {len(sources)} sources")
     served = served_at.isoformat()
     return [
         {
@@ -53,7 +55,7 @@ def build_prediction_lines(
             "probabilities": None,          # the served model does not expose them yet (D-013)
             "record": record,
         }
-        for index, (record, predicted) in enumerate(zip(records, classes))
+        for index, (record, predicted, source) in enumerate(zip(records, classes, sources))
     ]
 
 
