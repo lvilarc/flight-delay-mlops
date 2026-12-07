@@ -241,3 +241,15 @@ def test_test_evaluation_missing_a_metric_is_rejected(store, model_and_data):
     del metrics["expected_cost"]
     with pytest.raises(ValueError, match="expected_cost"):
         tracking.log_test_evaluation(version, {"metrics": metrics, "confusion": [[1, 0, 0]] * 3})
+
+
+def test_a_document_logged_on_a_version_can_be_downloaded_back(store, model_and_data, tmp_path):
+    """The drift reference goes into the version's run and comes back as a file."""
+    model, X = model_and_data
+    version, run_id = register_version(store, model, X)
+    tracking.log_version_dict(version, {"model_version": version}, tracking.DRIFT_REFERENCE)
+
+    assert tracking.DRIFT_REFERENCE in {a.path for a in mlflow.MlflowClient().list_artifacts(run_id)}
+    [path] = tracking.download_version_files(version, [tracking.DRIFT_REFERENCE], tmp_path / "out")
+    assert path == tmp_path / "out" / tracking.DRIFT_REFERENCE
+    assert path.read_text().strip().startswith("{")
