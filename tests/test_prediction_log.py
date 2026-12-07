@@ -30,7 +30,7 @@ def two_lines():
     return build_prediction_lines(
         [FLIGHT_WN, FLIGHT_DL],
         ["on_time", "moderate_delay"],
-        source="model",
+        sources=["model", "fallback"],
         request_id="req-1",
         served_at=SERVED_AT,
         model_version="3",
@@ -64,6 +64,11 @@ def test_line_carries_request_and_model_lineage():
     assert line["probabilities"] is None
 
 
+def test_source_is_per_flight():
+    """In one batch, a flight answered by the fallback keeps its own source next to the model's."""
+    assert [line["source"] for line in two_lines()] == ["model", "fallback"]
+
+
 def test_record_keeps_columns_outside_the_schema():
     """The flight number is not a feature, but the join with the labels needs it."""
     assert two_lines()[0]["record"]["OP_CARRIER_FL_NUM"] == 1234
@@ -73,7 +78,7 @@ def test_prediction_lines_include_mode():
     lines = build_prediction_lines(
         [FLIGHT_WN],
         ["on_time"],
-        source="model",
+        sources=["model"],
         request_id="req-sandbox",
         served_at=SERVED_AT,
         model_version="3",
