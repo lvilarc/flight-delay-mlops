@@ -1,9 +1,10 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DelayCategory = Literal["on_time", "moderate_delay", "severe_delay"]
+LeaderboardMode = Literal["live", "sandbox"]
 
 
 def parse_flight_date(val: str | date) -> date:
@@ -45,44 +46,44 @@ class FlightInstance(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     # Date / Time
-    FL_DATE: str = Field(
+    FL_DATE: str | None = Field(
         ...,
         description="Flight date in YYYY-MM-DD or M/D/YYYY format",
         examples=["2025-05-15"],
     )
-    CRS_DEP_TIME: int = Field(
+    CRS_DEP_TIME: int | None = Field(
         ...,
         description="Scheduled departure time in hhmm local format (e.g. 930 for 09:30)",
         examples=[930],
     )
-    CRS_ARR_TIME: int = Field(
+    CRS_ARR_TIME: int | None = Field(
         ...,
         description="Scheduled arrival time in hhmm local format (midnight is 2400 or 0)",
         examples=[1205],
     )
-    CRS_ELAPSED_TIME: float = Field(
+    CRS_ELAPSED_TIME: float | None = Field(
         ...,
         description="Scheduled flight duration in minutes",
         examples=[155.0],
     )
-    DISTANCE: float = Field(
+    DISTANCE: float | None = Field(
         ...,
         description="Flight distance in miles",
         examples=[950.0],
     )
 
     # Identifiers & Categoricals
-    OP_UNIQUE_CARRIER: str = Field(
+    OP_UNIQUE_CARRIER: str | None = Field(
         ...,
         description="Operating carrier 2-letter airline code (e.g. AA, DL, UA)",
         examples=["AA"],
     )
-    ORIGIN: str = Field(
+    ORIGIN: str | None = Field(
         ...,
         description="Origin airport 3-letter IATA code (e.g. DFW, ORD)",
         examples=["DFW"],
     )
-    DEST: str = Field(
+    DEST: str | None = Field(
         ...,
         description="Destination airport 3-letter IATA code (e.g. ORD, LAX)",
         examples=["ORD"],
@@ -120,7 +121,9 @@ class FlightInstance(BaseModel):
 
     @field_validator("FL_DATE")
     @classmethod
-    def validate_and_normalize_date(cls, v: str) -> str:
+    def validate_and_normalize_date(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         parsed = parse_flight_date(v)
         return parsed.isoformat()
 
@@ -132,6 +135,9 @@ class FlightInstance(BaseModel):
         FL_DATE using the BTS convention (1=Monday ... 7=Sunday). If contradictory values are
         passed, FL_DATE is the single source of truth and enforces consistency.
         """
+        if self.FL_DATE is None:
+            return self
+
         parsed = parse_flight_date(self.FL_DATE)
         if self.MONTH is None or self.MONTH != parsed.month:
             self.MONTH = parsed.month
@@ -143,7 +149,17 @@ class FlightInstance(BaseModel):
 
 
 class PredictRequest(BaseModel):
-    """Batch prediction request containing an array of flight records."""
+    """Leaderboard request containing metadata and an array of flight records."""
+
+    request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Leaderboard request identifier, reused by the later /labels delivery",
+    )
+    mode: LeaderboardMode = Field(
+        default="live",
+        description="sandbox traffic is isolated from live monitoring",
+    )
 
     instances: list[FlightInstance] = Field(
         ...,
@@ -188,3 +204,18 @@ class PredictResponse(BaseModel):
         description="Predicted delay severity categories preserving the input order",
         examples=[["on_time", "moderate_delay"]],
     )
+
+
+class LabelsRequest(BaseModel):
+    """Post-flight outcomes delivered by the leaderboard for a classified request."""
+
+    request_id: str = Field(..., min_length=1)
+    mode: LeaderboardMode
+    labels: list[DelayCategory] = Field(..., min_length=1)
+    outcomes: list[dict[str, Any]] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def labels_match_outcomes(self) -> "LabelsRequest":
+        if len(self.labels) != len(self.outcomes):
+            raise ValueError("labels and outcomes must contain the same number of flights")
+        return self

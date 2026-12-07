@@ -183,32 +183,50 @@ class FlightDelayPredictor:
 
     def predict_with_source(
         self, instances: list[FlightInstance]
-    ) -> tuple[list[DelayCategory], PredictionSource]:
-        """Like predict, and also says who answered: the loaded model or the fallback heuristic.
+    ) -> tuple[list[DelayCategory], list[PredictionSource]]:
+        """Like predict, and also says who answered each flight: the model or the fallback heuristic.
 
         The prediction log (D-013) records the source, so fallback answers are never counted
         as the model's performance. It is returned rather than stored on the predictor, which
         is shared by all requests: two requests at once would overwrite each other's value.
-        """
-        if not instances:
-            return [], "model" if self.model is not None else "fallback"
 
-        if self.model is not None:
+        The source is per flight: a flight with a missing feature goes to the heuristic, since
+        the model's input schema has no room for missing values, and the rest of the batch still
+        goes to the model. If the model fails, the whole batch falls back.
+        """
+        # Baseline heuristic fallback based on EDA insights (time-of-day delay accumulation)
+        classes = [self._baseline_predict(inst) for inst in instances]
+        sources: list[PredictionSource] = ["fallback"] * len(instances)
+
+        complete = [i for i, inst in enumerate(instances) if self._has_all_features(inst)]
+        if self.model is not None and complete:
             try:
-                df = self._instances_to_dataframe(instances)
-                raw_preds = self.model.predict(df)
-                return [self._normalize_prediction(p) for p in raw_preds], "model"
+                df = self._instances_to_dataframe([instances[i] for i in complete])
+                raw_preds = list(self.model.predict(df))
+                if len(raw_preds) != len(complete):
+                    raise ValueError(f"{len(raw_preds)} predictions for {len(complete)} flights")
+                for i, pred in zip(complete, raw_preds):
+                    classes[i] = self._normalize_prediction(pred)
+                    sources[i] = "model"
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     f"Model prediction failed ({e}); falling back to baseline heuristic."
                 )
+        return classes, sources
 
-        # Baseline heuristic fallback based on EDA insights (time-of-day delay accumulation)
-        return [self._baseline_predict(inst) for inst in instances], "fallback"
+    @staticmethod
+    def _has_all_features(instance: FlightInstance) -> bool:
+        """True if every model feature has a value (FL_DATE is not a feature: MONTH etc. come from it)."""
+        return all(value is not None for value in instance.model_dump(exclude={"FL_DATE"}).values())
 
     @staticmethod
     def _instances_to_dataframe(instances: list[FlightInstance]) -> pd.DataFrame:
-        """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures."""
+        """Builds a DataFrame of allowed pre-departure features typed to match MLflow signatures.
+
+        The model's input schema is strict: whole numbers must be int64 and the rest float64
+        (src/training/train.py, input_example). Only flights with every feature get here, so
+        the int64 cast never meets a missing value.
+        """
         df = pd.DataFrame([inst.model_dump(exclude={"FL_DATE"}) for inst in instances])
         for col in INT_COLUMNS:
             if col in df.columns:
@@ -224,10 +242,15 @@ class FlightDelayPredictor:
 
         Late-evening flights accumulate upstream delays across the National Airspace System.
         """
+        if instance.CRS_DEP_TIME is None:
+            return "on_time"
+
         dep_hour = instance.CRS_DEP_TIME // 100
 
         # High risk hours: 21:00-24:00 (late night departures have highest severe delay frequency)
         if dep_hour >= 21:
+            if instance.DISTANCE is None:
+                return "moderate_delay"
             return "severe_delay" if instance.DISTANCE > 1200 else "moderate_delay"
         # Moderate risk hours: 17:00-20:59
         elif dep_hour >= 17:
