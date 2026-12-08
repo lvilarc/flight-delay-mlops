@@ -312,3 +312,18 @@ def test_promote_refuses_without_a_tested_challenger(store, model_and_data):
     tracking.promote_challenger()
     with pytest.raises(RuntimeError, match="already is the champion"):
         tracking.promote_challenger()
+
+
+def test_rollback_puts_the_previous_champion_back(store, model_and_data):
+    """After a failed deploy, champion returns to the version it replaced and the new one is challenger again."""
+    model, X = model_and_data
+    first = registered_and_tested(store, model, X)
+    tracking.promote_challenger()
+    with pytest.raises(RuntimeError, match="no previous champion"):
+        tracking.rollback_champion()
+
+    second = registered_and_tested(store, model, X)
+    tracking.promote_challenger()
+    assert tracking.rollback_champion() == (first, second)
+    assert tracking.alias_version(tracking.CHAMPION_ALIAS) == first
+    assert tracking.alias_version(tracking.CHALLENGER_ALIAS) == second
