@@ -5,8 +5,11 @@
 # is on main. Testing every version and keeping the best would turn the test into one more
 # validation set: test the one that is best on the folds.
 #
-# After scoring, the version becomes @challenger, the candidate Promote can make champion. Testing
-# the current champion (to give it test numbers) leaves @challenger where it is.
+# First the drift reference of the version's training flights is logged into its run
+# (src/monitoring/reference.py), then it is scored and becomes @challenger, the candidate Promote can
+# make champion. In that order, a challenger always has both files the monitoring job needs on VM3
+# (test_evaluation.json, drift_reference.json; D-015). Testing the current champion (to give it test
+# numbers) leaves @challenger where it is.
 #
 # The image is the latest commit of main, whatever version is scored: the model (pipeline,
 # features, decision rule) comes from the registry and the test period and config from its own
@@ -37,7 +40,7 @@ env:
 
 jobs:
   holdout:
-    name: Test and mark challenger
+    name: Reference, test and mark challenger
     runs-on: [self-hosted, vm1]
     timeout-minutes: 60
     steps:
@@ -86,6 +89,15 @@ jobs:
             exit 1
           }
 
+      - name: Drift reference
+        run: |
+          set -o pipefail
+          docker run --rm --network host \
+            -v "$DATA_DIR":/app/data/raw:ro \
+            -e MLFLOW_TRACKING_URI \
+            --entrypoint python \
+            "$IMAGE" -m src.monitoring.reference --version "$VERSION" | tee reference.log
+
       - name: Test
         run: |
           set -o pipefail
@@ -99,6 +111,7 @@ jobs:
             echo "- Scored with \`$IMAGE\`"
             echo "- Result: \`$(tail -n 2 holdout.log | head -n 1)\`"
             echo "- Challenger: \`$(tail -n 1 holdout.log)\`"
+            echo "- Drift reference: \`$(tail -n 1 reference.log)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove local image

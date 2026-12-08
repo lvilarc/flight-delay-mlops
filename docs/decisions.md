@@ -313,5 +313,11 @@
   # VM1: first connection, as the runner's user
   sudo -u github-runner ssh -i /home/github-runner/.ssh/deploy_vm3 deploy@10.17.0.233 docker ps
   ```
+- **Update (2026-12-08), monitoring in the same deploy:** the monitoring job (D-015 to D-017, `src/monitoring/job.py`) runs on VM3 next to the API and needs the served model's two files. So that they always belong to the model being served:
+  - CI builds, smoke-tests and publishes `flight-monitor:<sha>` with the other two images (D-012).
+  - *Holdout* logs the version's drift reference (`src/monitoring/reference.py`) before testing it, so every `challenger` has both files.
+  - *Deploy* also exports the champion's monitoring files (`src/monitoring/bundle.py`) and sends the monitoring image. `deploy.sh` swaps `model/` and `monitoring/` together, recreates both containers, checks that the job's `/metrics` reports the champion's version, and rolls back both on failure.
+  - If a deploy started by *Promote* fails, `@champion` is moved back to the version it replaced (`promote.py --rollback`, from the `previous_champion` tag), so MLflow never names a champion that VM3 does not serve. A manual redeploy never moves the alias.
+  - One more setup line on VM3: `sudo mkdir -p /opt/flight-delay-mlops/monitoring && sudo chown -R deploy:deploy /opt/flight-delay-mlops/monitoring`.
 - **Status:** Implemented. First deploy pending; it also moves the D-020 container to the `flight-api` compose project.
 - **Owner:** Lucas

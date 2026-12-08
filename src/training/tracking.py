@@ -416,3 +416,21 @@ def export_version(version: str, out: str | Path) -> Path:
         shutil.rmtree(staging, ignore_errors=True)
     (out / ".model_version").write_text(f"{version}\n")
     return out
+
+
+def rollback_champion() -> tuple[str, str]:
+    """Move champion back to the version it replaced (its previous_champion tag). Returns (back to, from).
+
+    Used when the deploy of a new champion fails, so MLflow never names a champion that VM3 does
+    not serve. The failed version stays challenger, so it can be looked at and promoted again.
+    """
+    current = alias_version(CHAMPION_ALIAS)
+    if current is None:
+        raise RuntimeError("No champion to roll back")
+    client = MlflowClient()
+    previous = client.get_model_version(REGISTERED_MODEL, current).tags.get("previous_champion", "none")
+    if previous == "none":
+        raise RuntimeError(f"Champion v{current} has no previous champion to go back to")
+    client.set_registered_model_alias(REGISTERED_MODEL, CHAMPION_ALIAS, previous)
+    client.set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, current)
+    return previous, current
