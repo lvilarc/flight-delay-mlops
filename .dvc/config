@@ -1,0 +1,8 @@
+[cache]
+    dir = /opt/flight-delay-dvc-cache
+    shared = group
+    type = hardlink
+[core]
+    remote = vm1
+['remote "vm1"']
+    url = /opt/flight-delay-dvc-store
