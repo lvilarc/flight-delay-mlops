@@ -1,0 +1,60 @@
+# Promote the challenger to champion (VM1 runner, D-006).
+#
+# The decision is a person's: compare the test numbers of @challenger and @champion in the MLflow
+# registry (tags test_expected_cost and test_macro_f1, set by Holdout), then click Run workflow.
+# There is no input: only the current challenger can be promoted. It refuses when there is no
+# challenger, when it was never tested, or when it already is the champion. The new champion is
+# tagged previous_champion, the version to go back to in a rollback.
+#
+# Promoting does not deploy: delivering the champion to the API is a separate step (D-020).
+#
+# Start it from GitHub: Actions -> Promote -> Run workflow, on main.
+
+name: Promote
+
+on:
+  workflow_dispatch:
+
+# Shares VM1 with training and Holdout, so the challenger can't move while it is promoted
+concurrency:
+  group: train
+  cancel-in-progress: false
+
+env:
+  REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
+  MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
+
+jobs:
+  promote:
+    name: Challenger to champion
+    runs-on: [self-hosted, vm1]
+    timeout-minutes: 15
+    steps:
+      - name: Check branch
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::Run Promote on main."; exit 1; }
+          echo "IMAGE=$REGISTRY/flight-train:$GITHUB_SHA" >> "$GITHUB_ENV"
+
+      - name: Check MLflow is reachable
+        run: curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "MLflow not reachable at $MLFLOW_TRACKING_URI"; exit 1; }
+
+      - name: Pull image
+        run: |
+          docker pull "$IMAGE" || {
+            echo "::error::$IMAGE is not in the registry: wait for CI on the latest main commit, then run Promote again."
+            exit 1
+          }
+
+      - name: Promote
+        run: |
+          set -o pipefail
+          docker run --rm --network host -e MLFLOW_TRACKING_URI \
+            --entrypoint python "$IMAGE" -m src.training.promote | tee promote.log
+          echo "### Promotion by $GITHUB_ACTOR" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$(tail -n 1 promote.log)\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local image
+        if: always()
+        run: |
+          docker rmi "$IMAGE" 2> /dev/null || true
+          docker image prune -f
