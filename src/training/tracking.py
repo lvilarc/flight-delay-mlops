@@ -18,6 +18,13 @@ Usage from train.py:
         tracking.log_metrics(metrics)       # with folds: the mean over them
         tracking.log_confusion_matrix(matrix)
         tracking.log_model(pipeline, example, spec.skops_trusted_types)
+
+Usage from holdout.py (the test period of a registered version, logged into its training run):
+
+    run_id = tracking.version_run(version)
+    config, params = tracking.run_config(run_id), tracking.run_params(run_id)
+    model = tracking.load_version(version)
+    tracking.log_test_evaluation(version, report)
 """
 
 import getpass
@@ -32,6 +39,7 @@ from typing import Any
 
 import mlflow
 import pandas as pd
+import yaml
 from mlflow import MlflowClient
 from mlflow.models import infer_signature
 from mlflow.sklearn import log_model as log_sklearn_model
@@ -42,6 +50,7 @@ from src.training.paths import PROJECT_ROOT
 EXPERIMENT = "flight-delay"
 REGISTERED_MODEL = "flight-delay"
 CHALLENGER_ALIAS = "challenger"     # promotion to "champion" is a separate, deliberate step
+TEST_REPORT = "test_evaluation.json"    # holdout.py's report, an artifact of the version's run
 
 REQUIRED_METRICS = [
     "expected_cost",                # D-011
@@ -259,3 +268,67 @@ def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[s
         raise RuntimeError(f"The model was logged but not registered as {REGISTERED_MODEL!r}")
     MlflowClient().set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, str(version))
     return int(version)
+
+
+def _require_tracking_uri() -> None:
+    if not os.getenv("MLFLOW_TRACKING_URI"):
+        # Without it mlflow silently uses ./mlruns, which has none of the registered versions
+        raise RuntimeError("MLFLOW_TRACKING_URI is not set (dev: http://localhost:5000, see .env.example)")
+
+
+def resolve_version(version: str | None = None, alias: str | None = None) -> str:
+    """The version number of flight-delay given either a number or an alias (champion, challenger)."""
+    _require_tracking_uri()
+    if (version is None) == (alias is None):
+        raise ValueError("Give exactly one of version and alias")
+    if alias is not None:
+        return str(MlflowClient().get_model_version_by_alias(REGISTERED_MODEL, alias).version)
+    return str(version)
+
+
+def version_run(version: str) -> str:
+    """The id of the training run that logged a registered version."""
+    _require_tracking_uri()
+    run_id = MlflowClient().get_model_version(REGISTERED_MODEL, str(version)).run_id
+    if run_id is None:
+        raise RuntimeError(f"{REGISTERED_MODEL} v{version} has no training run")
+    return run_id
+
+
+def run_params(run_id: str) -> dict[str, str]:
+    """The params a run logged (log_params), e.g. test_start and test_end."""
+    return dict(MlflowClient().get_run(run_id).data.params)
+
+
+def run_config(run_id: str) -> dict[str, Any]:
+    """The train.yaml a run used (log_config): its features and decision rule match the model."""
+    return yaml.safe_load(mlflow.artifacts.load_text(f"runs:/{run_id}/train.yaml"))
+
+
+def load_version(version: str) -> Any:
+    """A registered version as the fitted sklearn model (with predict_proba), not the pyfunc wrapper."""
+    return mlflow.sklearn.load_model(f"models:/{REGISTERED_MODEL}/{version}")
+
+
+def log_test_evaluation(version: str, report: Mapping[str, Any]) -> None:
+    """Add holdout.py's results to the version's own training run, and tag the version.
+
+    The run gets test_<metric> for every metric (next to the fold metrics, which keep their names),
+    the confusion matrix as test_confusion_matrix.csv and the whole report as test_evaluation.json.
+    The version gets test_macro_f1 and test_expected_cost tags, to compare versions in the registry
+    before moving champion by hand.
+    """
+    missing = [m for m in REQUIRED_METRICS if m not in report["metrics"]]
+    if missing:
+        raise ValueError(f"Missing D-006 metrics: {missing}")
+    run_id = version_run(version)
+    with mlflow.start_run(run_id=run_id):
+        mlflow.log_metrics({f"test_{name}": float(value) for name, value in report["metrics"].items()})
+        table = pd.DataFrame(report["confusion"], index=[f"true_{c}" for c in CLASSES],
+                             columns=[f"pred_{c}" for c in CLASSES])
+        mlflow.log_text(table.to_csv(), "test_confusion_matrix.csv")
+        mlflow.log_dict(dict(report), TEST_REPORT)
+    client = MlflowClient()
+    for name in ("macro_f1", "expected_cost"):
+        client.set_model_version_tag(REGISTERED_MODEL, str(version), f"test_{name}",
+                                     f"{report['metrics'][name]:.4f}")

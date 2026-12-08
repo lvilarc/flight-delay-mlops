@@ -185,3 +185,66 @@ def test_ci_refuses_unknown_commit(store, no_git, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     with pytest.raises(RuntimeError, match="git_commit is unknown"), tracking.start_run("lgbm", store):
         pass
+
+
+def register_version(store, model, X):
+    """A training run as train.py logs it (test period, train.yaml), registered as challenger."""
+    with tracking.start_run("logreg", store) as run:
+        tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "expanding", 3,
+                            ("2022-01-01", "2023-09-12"), ("2022-06-01", "2023-09-12"),
+                            ("2023-09-13", "2023-12-31"))
+        tracking.log_config({"features": ["DISTANCE"], "decision": {"rule": "argmax"}})
+        tracking.log_metrics(all_metrics())
+        version = tracking.log_model(model, X.head(2))
+    return str(version), run.info.run_id
+
+
+def test_a_registered_version_gives_back_its_run_config_and_model(store, model_and_data):
+    """holdout.py finds the run of a version, its test period and train.yaml, and a model with predict_proba."""
+    model, X = model_and_data
+    version, run_id = register_version(store, model, X)
+
+    assert tracking.resolve_version(alias=tracking.CHALLENGER_ALIAS) == version
+    assert tracking.resolve_version(version=version) == version
+    assert tracking.version_run(version) == run_id
+    params = tracking.run_params(run_id)
+    assert (params["test_start"], params["test_end"]) == ("2023-09-13", "2023-12-31")
+    assert tracking.run_config(run_id)["features"] == ["DISTANCE"]
+    loaded = tracking.load_version(version)
+    assert loaded.predict_proba(X).shape == (len(X), 3)
+
+
+def test_resolve_version_needs_exactly_one_of_version_and_alias(store):
+    with pytest.raises(ValueError, match="exactly one"):
+        tracking.resolve_version()
+    with pytest.raises(ValueError, match="exactly one"):
+        tracking.resolve_version("1", "champion")
+
+
+def test_test_evaluation_goes_into_the_version_run_and_tags(store, model_and_data):
+    """The test metrics sit next to the fold metrics (test_ prefix), with the report and the tags."""
+    model, X = model_and_data
+    version, run_id = register_version(store, model, X)
+    report = {"metrics": all_metrics(0.3), "confusion": [[5, 1, 0], [1, 2, 0], [0, 1, 1]], "flights": 11}
+
+    tracking.log_test_evaluation(version, report)
+
+    client = mlflow.MlflowClient()
+    logged = client.get_run(run_id)
+    assert logged.data.metrics["test_macro_f1"] == 0.3
+    assert logged.data.metrics["macro_f1"] == 0.5             # the fold metric is untouched
+    artifacts = {a.path for a in client.list_artifacts(run_id)}
+    assert {tracking.TEST_REPORT, "test_confusion_matrix.csv"} <= artifacts
+    assert mlflow.artifacts.load_dict(f"runs:/{run_id}/{tracking.TEST_REPORT}")["flights"] == 11
+    tags = client.get_model_version(tracking.REGISTERED_MODEL, version).tags
+    assert tags["test_macro_f1"] == "0.3000"
+    assert tags["test_expected_cost"] == "0.3000"
+
+
+def test_test_evaluation_missing_a_metric_is_rejected(store, model_and_data):
+    model, X = model_and_data
+    version, _ = register_version(store, model, X)
+    metrics = all_metrics()
+    del metrics["expected_cost"]
+    with pytest.raises(ValueError, match="expected_cost"):
+        tracking.log_test_evaluation(version, {"metrics": metrics, "confusion": [[1, 0, 0]] * 3})
