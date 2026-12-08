@@ -1,5 +1,6 @@
-# Raw data (large, not versioned)
-data/
+# Raw data: the contents live in DVC on VM1, only data/raw.dvc is in git.
+# A plain path: DVC skips .dvc files under a `/data/*` + `!` exception pattern.
+/data/raw/
 .vscode/
 
 # Python cache & build

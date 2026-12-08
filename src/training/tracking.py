@@ -41,6 +41,7 @@ import mlflow
 import pandas as pd
 import yaml
 from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 from mlflow.sklearn import log_model as log_sklearn_model
 
@@ -49,7 +50,9 @@ from src.training.paths import PROJECT_ROOT
 
 EXPERIMENT = "flight-delay"
 REGISTERED_MODEL = "flight-delay"
-CHALLENGER_ALIAS = "challenger"     # promotion to "champion" is a separate, deliberate step
+CHALLENGER_ALIAS = "challenger"     # the version chosen and tested (holdout.py --challenger), D-006
+CHAMPION_ALIAS = "champion"         # what the API serves; only the challenger can become it (promote.py)
+TESTED_TAG = "test_expected_cost"   # set by log_test_evaluation: a version without it was never tested
 TEST_REPORT = "test_evaluation.json"    # holdout.py's report, an artifact of the version's run
 DRIFT_REFERENCE = "drift_reference.json"    # src/monitoring/reference.py's output, same place
 
@@ -116,7 +119,14 @@ def _author() -> str:
 
 
 def data_version(raw_dir: str | Path) -> str:
-    """Short hash of the raw file names and sizes: changes when a month is added or re-downloaded."""
+    """The DVC hash of data/raw when given, else a short hash of the raw file names and sizes.
+
+    train.yml passes DATA_VERSION (dvc-<md5> from data/raw.dvc) once it checked the data on VM1
+    matches the commit (D-021). Without it, as on a laptop, the names and sizes hash changes when a
+    month is added or re-downloaded.
+    """
+    if dvc_version := os.getenv("DATA_VERSION"):
+        return dvc_version
     files = sorted(Path(raw_dir).glob("ontime_*.csv"))
     digest = hashlib.sha256()
     for f in files:
@@ -237,14 +247,15 @@ def log_confusion_matrix(matrix: Sequence[Sequence[int]], labels: Sequence[str] 
 
 def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[str] = (),
               register: bool = True) -> int | None:
-    """Log the fitted sklearn pipeline, register it and point the challenger alias at it.
+    """Log the fitted sklearn pipeline and register it as a new version, without moving any alias.
 
     MLflow saves sklearn models with skops, which only loads types on an allowlist (safer than pickle).
     `trusted_types` are the extra types this model needs, from its ModelSpec (models/<name>.py).
-    Returns the registered model version.
+    Returns the registered model version. Registering is not choosing: a version becomes challenger
+    only when someone tests it (holdout.py --challenger, D-006).
 
     With register=False (experiments from a branch, D-019) the model is only logged in the run: no
-    new version and challenger is not moved, so it can never be promoted. Returns None then.
+    new version, so it can never be tested or promoted. Returns None then.
     """
     signature = infer_signature(input_example, model.predict(input_example))
     info = log_sklearn_model(
@@ -260,11 +271,11 @@ def log_model(model: Any, input_example: pd.DataFrame, trusted_types: Sequence[s
     version = info.registered_model_version
     if version is None:
         raise RuntimeError(f"The model was logged but not registered as {REGISTERED_MODEL!r}")
-    MlflowClient().set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, str(version))
     return int(version)
 
 
 def _require_tracking_uri() -> None:
+    """Fail early when MLFLOW_TRACKING_URI is not set, instead of reading an empty ./mlruns."""
     if not os.getenv("MLFLOW_TRACKING_URI"):
         # Without it mlflow silently uses ./mlruns, which has none of the registered versions
         raise RuntimeError("MLFLOW_TRACKING_URI is not set (dev: http://localhost:5000, see .env.example)")
@@ -339,3 +350,43 @@ def download_version_files(version: str, names: Sequence[str], dst: str | Path) 
     run_id = version_run(version)
     return [Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=name, dst_path=str(dst)))
             for name in names]
+
+
+def alias_version(alias: str) -> str | None:
+    """The version an alias points at, or None if the alias is not set yet."""
+    _require_tracking_uri()
+    try:
+        return str(MlflowClient().get_model_version_by_alias(REGISTERED_MODEL, alias).version)
+    except MlflowException:
+        return None
+
+
+def set_challenger(version: str) -> bool:
+    """Point challenger at a version just tested. Returns False, moving nothing, if it is the champion.
+
+    Testing the champion (to give it test numbers) must not make it its own challenger.
+    """
+    if alias_version(CHAMPION_ALIAS) == str(version):
+        return False
+    MlflowClient().set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, str(version))
+    return True
+
+
+def promote_challenger() -> tuple[str, str | None]:
+    """Move champion to the current challenger. Returns the new and the previous champion versions.
+
+    Only the challenger can be promoted, only once it has test numbers, and not if it already is the
+    champion. The new champion gets a previous_champion tag, so a rollback knows where to go back.
+    """
+    challenger = alias_version(CHALLENGER_ALIAS)
+    if challenger is None:
+        raise RuntimeError("No challenger to promote: test a version first (Holdout)")
+    client = MlflowClient()
+    if TESTED_TAG not in client.get_model_version(REGISTERED_MODEL, challenger).tags:
+        raise RuntimeError(f"Challenger v{challenger} has no test numbers: run Holdout on it first")
+    previous = alias_version(CHAMPION_ALIAS)
+    if previous == challenger:
+        raise RuntimeError(f"Challenger v{challenger} already is the champion: nothing to promote")
+    client.set_model_version_tag(REGISTERED_MODEL, challenger, "previous_champion", previous or "none")
+    client.set_registered_model_alias(REGISTERED_MODEL, CHAMPION_ALIAS, challenger)
+    return challenger, previous

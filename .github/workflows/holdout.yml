@@ -1,0 +1,108 @@
+# Test one registered model on its test period and make it the challenger (VM1 runner, D-006).
+#
+# Experiments are compared on their fold metrics; a person picks the best registered version and
+# tests it here. Only runs from main register (D-019), so the test is only ever used on code that
+# is on main. Testing every version and keeping the best would turn the test into one more
+# validation set: test the one that is best on the folds.
+#
+# After scoring, the version becomes @challenger, the candidate Promote can make champion. Testing
+# the current champion (to give it test numbers) leaves @challenger where it is.
+#
+# The image is the latest commit of main, whatever version is scored: the model (pipeline,
+# features, decision rule) comes from the registry and the test period and config from its own
+# run, while the image only brings the scoring code. One scoring code for every version keeps
+# champion and challenger comparable.
+#
+# Start it from GitHub: Actions -> Holdout -> Run workflow, on main, with the version number.
+
+name: Holdout
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Registered version of flight-delay to test, e.g. 11"
+        required: true
+
+# Shares VM1 with training: one job at a time, and a second request waits
+concurrency:
+  group: train
+  cancel-in-progress: false
+
+env:
+  REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
+  DATA_REPO: /opt/flight-delay-mlops             # VM1's clone: holds the data and its data/raw.dvc (D-021)
+  DATA_DIR: /opt/flight-delay-mlops/data/raw     # raw BTS CSVs on VM1 (D-010)
+  MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
+
+jobs:
+  holdout:
+    name: Test and mark challenger
+    runs-on: [self-hosted, vm1]
+    timeout-minutes: 60
+    steps:
+      - name: Check inputs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::Run Holdout on main (the scoring code of main)."; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+$ ]] || { echo "::error::version must be a number, got '$VERSION'."; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "IMAGE=$REGISTRY/flight-train:$GITHUB_SHA" >> "$GITHUB_ENV"
+
+      - name: Get main's data version
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: data/raw.dvc
+          sparse-checkout-cone-mode: false
+
+      # Same check as train.yml (D-021): the test period is read from the data main records.
+      - name: Check data version
+        run: |
+          field() { awk -v key="$1:" '$1 == key || $2 == key { print $NF; exit }' "$2"; }
+          want=$(field md5 data/raw.dvc)
+          have=$(field md5 "$DATA_REPO/data/raw.dvc")
+          if [[ "$want" != "$have" ]]; then
+            echo "::error::main expects data $want, VM1 has $have."
+            echo "::error::On VM1: cd $DATA_REPO && git checkout main && git pull && dvc checkout"
+            exit 1
+          fi
+          files=$(find "$DATA_DIR" -maxdepth 1 -type f | wc -l)
+          bytes=$(find "$DATA_DIR" -maxdepth 1 -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+          if [[ "$files" != "$(field nfiles data/raw.dvc)" || "$bytes" != "$(field size data/raw.dvc)" ]]; then
+            echo "::error::$DATA_DIR has $files files, $bytes bytes; data/raw.dvc records" \
+                 "$(field nfiles data/raw.dvc) files, $(field size data/raw.dvc) bytes. Run dvc status on VM1."
+            exit 1
+          fi
+
+      - name: Check MLflow is reachable
+        run: curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "MLflow not reachable at $MLFLOW_TRACKING_URI"; exit 1; }
+
+      - name: Pull scoring image
+        run: |
+          docker pull "$IMAGE" || {
+            echo "::error::$IMAGE is not in the registry: CI publishes an image for each commit on main once"
+            echo "::error::its CI run passed. Wait for CI on the latest main commit, then run Holdout again."
+            exit 1
+          }
+
+      - name: Test
+        run: |
+          set -o pipefail
+          docker run --rm --network host \
+            -v "$DATA_DIR":/app/data/raw:ro \
+            -e MLFLOW_TRACKING_URI \
+            --entrypoint python \
+            "$IMAGE" -m src.training.holdout --version "$VERSION" --challenger | tee holdout.log
+          {
+            echo "### Test evaluation of v$VERSION"
+            echo "- Scored with \`$IMAGE\`"
+            echo "- Result: \`$(tail -n 2 holdout.log | head -n 1)\`"
+            echo "- Challenger: \`$(tail -n 1 holdout.log)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local image
+        if: always()
+        run: |
+          docker rmi "$IMAGE" 2> /dev/null || true
+          docker image prune -f

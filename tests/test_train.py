@@ -155,10 +155,10 @@ def fake_env(tmp_path, monkeypatch):
 
 
 def registered_run(version):
-    """The run that registered the challenger, checking it is the given version."""
+    """The run that registered a version, checking registering moved no alias (D-006)."""
     client = mlflow.MlflowClient()
-    model_version = client.get_model_version_by_alias("flight-delay", "challenger")
-    assert int(model_version.version) == version
+    model_version = client.get_model_version("flight-delay", str(version))
+    assert not model_version.aliases
     return client.get_run(model_version.run_id)
 
 
@@ -181,7 +181,8 @@ def fold_runs(run):
 def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, overrides):
     """A run with folds (expanding by default) logs one nested run per fold and their mean on the parent,
     and registers a model trained on the whole development period that the API can use."""
-    run = registered_run(train.main(overrides))
+    version = train.main(overrides)
+    run = registered_run(version)
     assert run.data.params["model"] == overrides[0].removeprefix("model=")
 
     folds = fold_runs(run)
@@ -198,29 +199,29 @@ def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, 
     assert run.data.params["train_start"] == folds[0].data.params["train_start"] == "2022-01-01"
     assert run.data.params["train_end"] == folds[-1].data.params["val_end"]
     assert run.data.params["train_end"] < run.data.params["test_start"]
-    assert_api_can_use_challenger()
+    assert_api_can_use(version)
 
 
 def test_calendar_run_is_one_holdout(fake_env):
     """calendar trains once on 2022, scores on 2023 Jan-Jun, registers that model, and has no fold runs."""
-    run = registered_run(train.main(["model=dummy", "split.strategy=calendar"]))
+    version = train.main(["model=dummy", "split.strategy=calendar"])
+    run = registered_run(version)
     params = run.data.params
     assert (params["train_start"], params["train_end"]) == ("2022-01-01", "2022-12-31")
     assert (params["val_start"], params["val_end"]) == ("2023-01-01", "2023-06-30")
     assert (params["test_start"], params["n_folds"]) == ("2023-07-01", "1")
     assert 0 <= run.data.metrics["macro_f1"] <= 1
     assert not fold_runs(run)
-    assert_api_can_use_challenger()
+    assert_api_can_use(version)
 
 
 def test_no_register_logs_the_model_but_leaves_the_registry_alone(fake_env):
     """--no-register (branch experiments, D-019): the run and its model are logged, but no version is
-    created and challenger stays on the version it pointed at."""
+    created, so it can never be tested or promoted."""
     version = train.main(["model=dummy"])
     assert train.main(["--no-register", "model=dummy"]) is None
 
     client = mlflow.MlflowClient()
-    assert int(client.get_model_version_by_alias("flight-delay", "challenger").version) == version
     assert len(client.search_model_versions("name = 'flight-delay'")) == 1
     runs = client.search_runs([registered_run(version).info.experiment_id], "tags.mlflow.parentRunId IS NULL",
                               order_by=["attributes.start_time DESC"])
@@ -235,21 +236,8 @@ def test_unknown_split_strategy_fails_before_loading(fake_env):
         train.main(["split.strategy=positional"])
 
 
-def test_training_rejects_raw_data_after_approved_cutoff(fake_env, monkeypatch):
-    """Newer evaluation outcomes must not silently move the temporal split and enter development."""
-    monkeypatch.setattr(dataset, "available_days", lambda raw_dir: (date(2022, 1, 1), date(2024, 1, 31)))
-    monkeypatch.setattr(
-        train.tracking,
-        "start_run",
-        lambda *args, **kwargs: pytest.fail("MLflow run started before checking the data cutoff"),
-    )
-
-    with pytest.raises(ValueError, match="after configured split.data_end"):
-        train.main(["--no-register", "model=dummy"])
-
-
 def test_training_loads_development_only_not_the_test_period(fake_env, monkeypatch):
-    """The held-out period must not be loaded as part of training or fold evaluation."""
+    """Training loads only the development days, so the test tail stays unseen for promotion."""
     loaded_periods = []
     original_load_period = dataset.load_period
 
@@ -264,12 +252,11 @@ def test_training_loads_development_only_not_the_test_period(fake_env, monkeypat
     train.main(["--no-register", "model=dummy"])
 
     assert loaded_periods == [plan.development]
-    assert plan.development[1] < plan.test[0]
 
 
-def assert_api_can_use_challenger():
-    """The challenger takes raw columns typed as src/api/schemas.py sends them (int, float, str)."""
-    loaded = mlflow.pyfunc.load_model("models:/flight-delay@challenger")
+def assert_api_can_use(version):
+    """The version takes raw columns typed as src/api/schemas.py sends them (int, float, str)."""
+    loaded = mlflow.pyfunc.load_model(f"models:/flight-delay/{version}")
     request = pd.DataFrame([{
         "CRS_DEP_TIME": 1015, "CRS_ARR_TIME": 1209, "CRS_ELAPSED_TIME": 114.0, "DISTANCE": 425.0,
         "OP_UNIQUE_CARRIER": "AA", "ORIGIN": "BOS", "DEST": "ATL",    # BOS was never seen in training

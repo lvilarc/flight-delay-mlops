@@ -85,6 +85,13 @@ def test_a_class_missing_from_a_group_scores_zero_like_in_training():
 
 
 def test_version_or_alias_is_required():
+    """The command needs to know which version to score."""
     with pytest.raises(SystemExit):
         holdout.parse_args([])
     assert holdout.parse_args(["--alias", "challenger"]).alias == "challenger"
+
+
+def test_challenger_is_only_moved_when_asked():
+    """Scoring alone moves no alias; --challenger (the Holdout workflow) marks the version tested."""
+    assert holdout.parse_args(["--version", "9"]).challenger is False
+    assert holdout.parse_args(["--version", "9", "--challenger"]).challenger is True

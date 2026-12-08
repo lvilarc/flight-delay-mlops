@@ -49,7 +49,7 @@ def test_requires_tracking_uri(monkeypatch, tmp_path):
 
 
 def test_full_run_follows_d006(store, model_and_data):
-    """A full run logs the D-006 params, metrics, tags and artifacts, and registers a loadable challenger."""
+    """A full run logs the D-006 params, metrics, tags and artifacts, and registers a loadable version."""
     model, X = model_and_data
     with tracking.start_run("logreg", store) as run:
         tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "calendar", 1,
@@ -80,9 +80,8 @@ def test_full_run_follows_d006(store, model_and_data):
     artifacts = {a.path for a in client.list_artifacts(run.info.run_id)}
     assert "confusion_matrix.csv" in artifacts
 
-    alias = client.get_model_version_by_alias(tracking.REGISTERED_MODEL, tracking.CHALLENGER_ALIAS)
-    assert alias.version == version
-    loaded = mlflow.pyfunc.load_model(f"models:/{tracking.REGISTERED_MODEL}@{tracking.CHALLENGER_ALIAS}")
+    assert not client.get_model_version(tracking.REGISTERED_MODEL, str(version)).aliases  # registering is not choosing
+    loaded = mlflow.pyfunc.load_model(f"models:/{tracking.REGISTERED_MODEL}/{version}")
     assert list(loaded.predict(X)) == list(model.predict(X))
 
 
@@ -138,6 +137,13 @@ def test_data_version_changes_with_files(tmp_path):
     assert tracking.data_version(tmp_path) != first
 
 
+def test_data_version_prefers_the_dvc_hash(tmp_path, monkeypatch):
+    """DATA_VERSION, set by train.yml from data/raw.dvc, wins over the names and sizes hash."""
+    (tmp_path / "ontime_2022_01.csv").write_text("a")
+    monkeypatch.setenv("DATA_VERSION", "dvc-54c20b8ef9fae94f963f917fde00004e")
+    assert tracking.data_version(tmp_path) == "dvc-54c20b8ef9fae94f963f917fde00004e"
+
+
 @pytest.fixture
 def no_git(monkeypatch):
     """No git and no lineage env vars, as in a training image built without the build args."""
@@ -181,7 +187,7 @@ def test_ci_refuses_unknown_commit(store, no_git, monkeypatch):
 
 
 def register_version(store, model, X):
-    """A training run as train.py logs it (test period, train.yaml), registered as challenger."""
+    """A training run as train.py logs it (test period, train.yaml), registered with no alias."""
     with tracking.start_run("logreg", store) as run:
         tracking.log_params("logreg", {"C": 1.0}, 42, ["DISTANCE"], "expanding", 3,
                             ("2022-01-01", "2023-09-12"), ("2022-06-01", "2023-09-12"),
@@ -197,6 +203,7 @@ def test_a_registered_version_gives_back_its_run_config_and_model(store, model_a
     model, X = model_and_data
     version, run_id = register_version(store, model, X)
 
+    tracking.set_challenger(version)
     assert tracking.resolve_version(alias=tracking.CHALLENGER_ALIAS) == version
     assert tracking.resolve_version(version=version) == version
     assert tracking.version_run(version) == run_id
@@ -208,6 +215,7 @@ def test_a_registered_version_gives_back_its_run_config_and_model(store, model_a
 
 
 def test_resolve_version_needs_exactly_one_of_version_and_alias(store):
+    """A version is named by a number or by an alias, never both or neither."""
     with pytest.raises(ValueError, match="exactly one"):
         tracking.resolve_version()
     with pytest.raises(ValueError, match="exactly one"):
@@ -235,6 +243,7 @@ def test_test_evaluation_goes_into_the_version_run_and_tags(store, model_and_dat
 
 
 def test_test_evaluation_missing_a_metric_is_rejected(store, model_and_data):
+    """A report missing a D-006 metric is refused, so every tested version stays comparable."""
     model, X = model_and_data
     version, _ = register_version(store, model, X)
     metrics = all_metrics()
@@ -253,3 +262,53 @@ def test_a_document_logged_on_a_version_can_be_downloaded_back(store, model_and_
     [path] = tracking.download_version_files(version, [tracking.DRIFT_REFERENCE], tmp_path / "out")
     assert path == tmp_path / "out" / tracking.DRIFT_REFERENCE
     assert path.read_text().strip().startswith("{")
+
+
+def registered_and_tested(store, model, X, expected_cost=0.3):
+    """A registered version that went through Holdout: it has test numbers and is the challenger."""
+    version, _ = register_version(store, model, X)
+    report = {"metrics": all_metrics(expected_cost), "confusion": [[1, 0, 0]] * 3, "flights": 3}
+    tracking.log_test_evaluation(version, report)
+    assert tracking.set_challenger(version)
+    return version
+
+
+def test_testing_the_champion_leaves_the_challenger_alone(store, model_and_data):
+    """Holdout on the champion gives it test numbers but does not make it its own challenger."""
+    model, X = model_and_data
+    champion = registered_and_tested(store, model, X)
+    tracking.promote_challenger()
+    challenger = registered_and_tested(store, model, X)
+
+    assert tracking.set_challenger(champion) is False
+    assert tracking.alias_version(tracking.CHALLENGER_ALIAS) == challenger
+
+
+def test_promote_moves_champion_to_the_tested_challenger(store, model_and_data):
+    """Promote makes the challenger champion and records the version it replaced."""
+    model, X = model_and_data
+    first = registered_and_tested(store, model, X)
+    assert tracking.promote_challenger() == (first, None)
+    second = registered_and_tested(store, model, X)
+
+    assert tracking.promote_challenger() == (second, first)
+    assert tracking.alias_version(tracking.CHAMPION_ALIAS) == second
+    tags = mlflow.MlflowClient().get_model_version(tracking.REGISTERED_MODEL, second).tags
+    assert tags["previous_champion"] == first
+
+
+def test_promote_refuses_without_a_tested_challenger(store, model_and_data):
+    """No challenger, a challenger never tested, or one already champion: nothing is promoted."""
+    model, X = model_and_data
+    with pytest.raises(RuntimeError, match="No challenger"):
+        tracking.promote_challenger()
+
+    untested, _ = register_version(store, model, X)
+    tracking.set_challenger(untested)
+    with pytest.raises(RuntimeError, match="no test numbers"):
+        tracking.promote_challenger()
+
+    registered_and_tested(store, model, X)
+    tracking.promote_challenger()
+    with pytest.raises(RuntimeError, match="already is the champion"):
+        tracking.promote_challenger()
