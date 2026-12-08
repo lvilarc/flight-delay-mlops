@@ -278,3 +278,40 @@
 - **Trade-off:** The remote is on the same disk as the data, so it protects against deleting or overwriting files by mistake, not against losing VM1; an off-VM remote can be added later. CI compares VM1's `data/raw.dvc`, count and size, not the file contents: a CSV edited in place at the same size is not caught (the files are read-only hardlinks, so this takes deliberate effort). Training an older commit with a different data version needs `dvc checkout` on VM1 first, which changes the data for every later run until switched back.
 - **Status:** Set up on VM1 on 2026-12-08; `dvc push` stored version `54c20b8e` (24 files, 4,470,271,046 bytes). VM1's root volume was also grown from 23 GB to 98 GB (`growpart`, `pvresize`, `lvextend`) to fit the store.
 - **Owner:** Lucas
+
+## D-022: Automated deploy of the champion to VM3 over SSH (2026-12-08)
+- **Context:** The assignment requires the deployment of the inference service and its model artifacts to be automated through CI/CD. D-020 delivered the API on VM3 by hand (`docker save`, `scp -3` through a workstation) and listed automating it as a TODO. VM3 cannot reach VM1's MLflow or registry, which listen on VM1's localhost only (D-007, D-012), but VM1 can SSH to VM3. VM2 is not used.
+- **Decision:**
+  - A *Deploy* workflow (`.github/workflows/deploy.yml`) on the VM1 runner. It runs after every successful *Promote* (`workflow_run`), or by hand to ship a new API image with the same champion.
+  - On VM1, where MLflow and the registry are local, it exports `@champion` as a folder the API serves without MLflow (`src/training/export.py`: the MLflow model plus `.model_version`), and sends VM3 the API image of the latest `main` commit with `docker save | ssh docker load`, only when VM3 does not have it yet.
+  - On VM3, `deploy/vm3/deploy.sh` swaps the model folder, recreates the container (compose project `flight-api`, port 8080), and checks that `/health` reports the champion's version and that `/classify` answers (`scripts/smoke_test_api.sh`, sent as `sandbox` traffic so it never reaches live monitoring). If a check fails, it puts the previous model and image back and the workflow fails. `/opt/flight-delay-mlops/deployed.env` records what is live.
+  - One SSH key, created on VM1 for the `github-runner` user. VM3 accepts it only for a `deploy` user in the `docker` group, and only from VM1's address (`from=` in `authorized_keys`). The key never leaves VM1 and is not a GitHub secret.
+- **Why:** Everything the deploy needs is already on VM1, so one workflow on the existing runner does it; no registry is exposed and no image goes through GitHub. A runner on VM3 was the alternative: it needs a second runner and the image and model passed through GitHub artifacts (about 1 GB per image).
+- **Trade-off:** Recreating the container leaves the API down for a few seconds per deploy. The deploy user can run any Docker command on VM3, which amounts to root there; it is limited to connections from VM1. A staging environment on VM2 was not built for time: the registry's `challenger` alias is the staging stage (D-006), and the post-deploy checks with rollback cover what a staging run would catch first.
+- **One-time setup:**
+  ```bash
+  # VM3, as admin: the deploy user and the folders it manages
+  sudo adduser --disabled-password --gecos "" deploy
+  sudo usermod -aG docker deploy
+  sudo chown -R deploy:deploy /opt/flight-delay-mlops/model
+  sudo chgrp deploy /opt/flight-delay-mlops && sudo chmod g+w /opt/flight-delay-mlops
+
+  # VM1, as the runner's user: the key, then accept VM3's host key once
+  sudo -u github-runner ssh-keygen -t ed25519 -N "" -C "vm1-deploy" -f /home/github-runner/.ssh/deploy_vm3
+  sudo cat /home/github-runner/.ssh/deploy_vm3.pub      # copy this line
+
+  # VM3, as admin: allow that key for deploy, from VM1 only. The quotes around the address are
+  # required: without them sshd ignores the whole line and asks for a password. The quoted
+  # heredoc keeps them when the line is pasted.
+  sudo -u deploy mkdir -p -m 700 /home/deploy/.ssh
+  sudo -u deploy tee -a /home/deploy/.ssh/authorized_keys > /dev/null <<'EOF'
+  from="10.17.0.150" <the line copied above>
+  EOF
+  sudo chmod 600 /home/deploy/.ssh/authorized_keys
+  sudo cat /home/deploy/.ssh/authorized_keys          # check the quotes are there
+
+  # VM1: first connection, as the runner's user
+  sudo -u github-runner ssh -i /home/github-runner/.ssh/deploy_vm3 deploy@10.17.0.233 docker ps
+  ```
+- **Status:** Implemented. First deploy pending; it also moves the D-020 container to the `flight-api` compose project.
+- **Owner:** Lucas

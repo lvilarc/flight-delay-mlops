@@ -1,8 +1,14 @@
-# Leaderboard API on VM3. The existing port-8000 container can remain running
-# while this version is validated on port 8080.
+# Leaderboard API on VM3 (D-020, D-022). Deployed by .github/workflows/deploy.yml, which runs
+# deploy/vm3/deploy.sh on VM3 with API_IMAGE set to the image of the latest main commit:
+#
+#   API_IMAGE=<image> docker compose -p flight-api -f /opt/flight-delay-mlops/deploy/docker-compose.yml up -d
+#
+# VM3 cannot reach VM1, so the image is loaded into VM3's Docker by the workflow (never pulled)
+# and the model is a folder exported from MLflow, mounted read-only. Port 8080 is the one
+# registered with the leaderboard.
 services:
   api:
-    image: flight-api:leaderboard-contract
+    image: ${API_IMAGE:?set API_IMAGE to the image to run}
     pull_policy: never
     container_name: flight-api-leaderboard
     restart: unless-stopped

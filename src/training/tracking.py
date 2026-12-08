@@ -30,7 +30,9 @@ Usage from holdout.py (the test period of a registered version, logged into its 
 import getpass
 import hashlib
 import os
+import shutil
 import subprocess
+import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -390,3 +392,27 @@ def promote_challenger() -> tuple[str, str | None]:
     client.set_model_version_tag(REGISTERED_MODEL, challenger, "previous_champion", previous or "none")
     client.set_registered_model_alias(REGISTERED_MODEL, CHAMPION_ALIAS, challenger)
     return challenger, previous
+
+
+def export_version(version: str, out: str | Path) -> Path:
+    """Write a registered version as a folder the API serves without MLflow (MLmodel + .model_version).
+
+    The API on VM3 cannot reach MLflow, so it loads the model from MODEL_PATH (src/api/model.py) and
+    reports the version from .model_version. `out` is replaced if it exists. Returns `out`.
+    """
+    _require_tracking_uri()
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=out.parent))
+    try:
+        downloaded = Path(mlflow.artifacts.download_artifacts(
+            artifact_uri=f"models:/{REGISTERED_MODEL}/{version}", dst_path=str(staging)))
+        if not (downloaded / "MLmodel").is_file():
+            raise RuntimeError(f"{REGISTERED_MODEL} v{version} downloaded without an MLmodel file")
+        if out.exists():
+            shutil.rmtree(out)
+        shutil.move(str(downloaded), str(out))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    (out / ".model_version").write_text(f"{version}\n")
+    return out
