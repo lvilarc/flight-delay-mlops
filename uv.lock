@@ -802,6 +802,10 @@ dev = [
     { name = "pyyaml" },
     { name = "ruff" },
 ]
+monitor = [
+    { name = "prometheus-client" },
+    { name = "scikit-learn" },
+]
 notebook = [
     { name = "ipykernel" },
     { name = "matplotlib" },
@@ -833,7 +837,10 @@ dev = [
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "ruff", specifier = ">=0.3" },
 ]
-monitor = []
+monitor = [
+    { name = "prometheus-client", specifier = ">=0.20" },
+    { name = "scikit-learn", specifier = ">=1.5" },
+]
 notebook = [
     { name = "ipykernel" },
     { name = "matplotlib", specifier = ">=3.11.2" },

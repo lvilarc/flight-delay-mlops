@@ -14,3 +14,23 @@ services:
     volumes:
       - /opt/flight-delay-mlops/model:/app/artifacts/model:ro
       - /opt/flight-delay-mlops/logs:/app/logs
+
+  # Monitoring job (Area D, D-015 to D-017): every 15 minutes it reads the API's live logs and the
+  # served model's monitoring files, and serves the drift and performance numbers on /metrics.
+  # Both folders are read-only: the job never changes what the API writes. The port is bound to
+  # localhost only, for checks from VM3 itself (curl localhost:9105/metrics); Prometheus will
+  # reach it over the compose network as monitor:9105.
+  # The files come from `python -m src.monitoring.bundle --alias champion` (one copy per champion).
+  monitor:
+    image: flight-monitor:v1
+    pull_policy: never
+    container_name: flight-monitor
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9105:9105"
+    environment:
+      PREDICTION_LOG_DIR: /app/logs
+      MONITORING_DIR: /app/monitoring
+    volumes:
+      - /opt/flight-delay-mlops/logs:/app/logs:ro
+      - /opt/flight-delay-mlops/monitoring:/app/monitoring:ro
