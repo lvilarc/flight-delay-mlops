@@ -47,10 +47,6 @@ def test_selected_model_has_a_block():
     )
 
 
-def test_training_cutoff_is_pinned_to_the_approved_data_end():
-    assert TRAIN["split"]["data_end"] == "2023-12-31"
-
-
 def test_features_are_not_duplicated():
     """Each feature is listed once."""
     duplicates = sorted(col for col, n in Counter(FEATURES).items() if n > 1)

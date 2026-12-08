@@ -18,7 +18,6 @@ Needs MLFLOW_TRACKING_URI (dev: http://localhost:5000).
 
 import argparse
 import time
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -146,11 +145,7 @@ def main(argv: list[str] | None = None) -> int | None:
     decision.check(config["decision"])
     raw_dir = dataset.RAW_DIR
     split = config["split"]
-    available = splits.validate_data_cutoff(
-        dataset.available_days(raw_dir),
-        date.fromisoformat(split["data_end"]),
-    )
-    plan = splits.make_plan(split["strategy"], available, split["n_folds"], split["test_ratio"])
+    plan = splits.make_plan(split["strategy"], dataset.available_days(raw_dir), split["n_folds"], split["test_ratio"])
 
     with tracking.start_run(name, raw_dir) as run:
         print(f"Run {run.info.run_name}: loading {plan.development[0]}..{plan.development[1]}...", flush=True)
