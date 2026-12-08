@@ -243,3 +243,30 @@
 - **Future implementation (TODO):** Automate image build, test, publication and deployment, and automate delivery of the promoted MLflow model to VM3. Use a secure registry reachable by VM3 or a deploy-only runner on VM3; pin and verify artifact versions, run health/contract checks after deployment, and provide a rollback path. Do not expose an unauthenticated registry to make this work.
 - **Status:** Deployed on VM3. `/health` confirmed `model_loaded: true` and model version `9`; smoke requests to `/classify` and `/labels` returned HTTP 200. The professor's leaderboard site has since confirmed the endpoint is working.
 - **Owner:** Miguel
+
+## D-021: Raw data versioned with DVC on VM1 (2026-12-08)
+- **Context:** The 24 monthly CSVs (4.2 GB) live only on VM1 (`/opt/flight-delay-mlops/data/raw`), where all training runs (D-010). Nothing in git said which data a commit was meant to train on: a month added or replaced on VM1 changed the next run's split without any review, and the `data_version` tag (a hash of file names and sizes) only showed it after the fact. Continuous training will add months (2024 labels from `/labels`), so data changes must be deliberate and traceable.
+- **Decision:**
+  - `data/raw` is tracked with DVC 3.67.1. Git holds only `data/raw.dvc` (the md5 of the folder, its file count and size) and `.dvc/config`; the CSVs stay out of git.
+  - Everything runs on VM1, and laptops need neither DVC nor the data. The cache is `/opt/flight-delay-dvc-cache`, hardlinked to the CSVs so they are one copy on disk; the remote is `/opt/flight-delay-dvc-store`, a real second copy. Both belong to the `mlops` group (`cache.shared = group`).
+  - `train.yml` checks that VM1's data is the version the commit records before it trains: the md5 in the commit's `data/raw.dvc` must equal the one in VM1's clone, and the file count and total size of `data/raw` must match. It then passes `DATA_VERSION=dvc-<md5>` into the container, which `tracking.py` records as the `data_version` tag. Commits from before DVC are trained unchecked, with the old tag.
+  - VM1's clone stays on `main`, so its `data/raw.dvc` is the one `main` trains with. Nothing is committed there: VM1's GitHub key is read-only, and the clone is the operations copy (compose files, `deploy/vm1/.env`, the data), not a place to develop.
+  - **Adding data** (or replacing a month: `rm` the old file first, since tracked files are read-only):
+    ```bash
+    # VM1
+    cd /opt/flight-delay-mlops && git checkout main && git pull
+    cp ~/ontime_2024_01.csv data/raw/
+    dvc add data/raw && dvc push
+
+    # laptop
+    git checkout main && git pull && git checkout -b data/2024-01
+    scp vm1-mlflow:/opt/flight-delay-mlops/data/raw.dvc data/raw.dvc
+    git commit -m "data: add 2024-01" data/raw.dvc && git push -u origin data/2024-01
+    # PR, merge, then on VM1: git checkout -- data/raw.dvc && git pull
+    ```
+    Between `dvc add` and the merge, VM1 holds data `main` does not record, so training `main` fails the data check on purpose: new data is only used once its PR is merged. The data branch itself can be trained (D-019). The old versions stay in the cache and the store, so `dvc checkout` can go back to any of them.
+- **Why:** The data version is part of the commit, so a data change shows up in a PR diff and a run can be traced to the exact files it used. One DVC setup on VM1 matches where training already happens; an SSH or cloud remote would add credentials and VPN access for no gain. Fetching `data/raw.dvc` with `scp` keeps VM1's key read-only and needs no new workflow.
+- **Alternatives rejected:** A write deploy key on VM1 to push data branches from there (anyone logged in as `admin` could push to the repo). A workflow on the VM1 runner that opens the data PR with `GITHUB_TOKEN`: no keys, but its PRs do not trigger CI, so the data branch gets no image and cannot be trained before merge. It becomes worth it once continuous training adds data automatically.
+- **Trade-off:** The remote is on the same disk as the data, so it protects against deleting or overwriting files by mistake, not against losing VM1; an off-VM remote can be added later. CI compares VM1's `data/raw.dvc`, count and size, not the file contents: a CSV edited in place at the same size is not caught (the files are read-only hardlinks, so this takes deliberate effort). Training an older commit with a different data version needs `dvc checkout` on VM1 first, which changes the data for every later run until switched back.
+- **Status:** Set up on VM1 on 2026-12-08; `dvc push` stored version `54c20b8e` (24 files, 4,470,271,046 bytes). VM1's root volume was also grown from 23 GB to 98 GB (`growpart`, `pvresize`, `lvextend`) to fit the store.
+- **Owner:** Lucas

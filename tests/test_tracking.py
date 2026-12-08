@@ -138,6 +138,13 @@ def test_data_version_changes_with_files(tmp_path):
     assert tracking.data_version(tmp_path) != first
 
 
+def test_data_version_prefers_the_dvc_hash(tmp_path, monkeypatch):
+    """DATA_VERSION, set by train.yml from data/raw.dvc, wins over the names and sizes hash."""
+    (tmp_path / "ontime_2022_01.csv").write_text("a")
+    monkeypatch.setenv("DATA_VERSION", "dvc-54c20b8ef9fae94f963f917fde00004e")
+    assert tracking.data_version(tmp_path) == "dvc-54c20b8ef9fae94f963f917fde00004e"
+
+
 @pytest.fixture
 def no_git(monkeypatch):
     """No git and no lineage env vars, as in a training image built without the build args."""

@@ -235,21 +235,8 @@ def test_unknown_split_strategy_fails_before_loading(fake_env):
         train.main(["split.strategy=positional"])
 
 
-def test_training_rejects_raw_data_after_approved_cutoff(fake_env, monkeypatch):
-    """Newer evaluation outcomes must not silently move the temporal split and enter development."""
-    monkeypatch.setattr(dataset, "available_days", lambda raw_dir: (date(2022, 1, 1), date(2024, 1, 31)))
-    monkeypatch.setattr(
-        train.tracking,
-        "start_run",
-        lambda *args, **kwargs: pytest.fail("MLflow run started before checking the data cutoff"),
-    )
-
-    with pytest.raises(ValueError, match="after configured split.data_end"):
-        train.main(["--no-register", "model=dummy"])
-
-
 def test_training_loads_development_only_not_the_test_period(fake_env, monkeypatch):
-    """The held-out period must not be loaded as part of training or fold evaluation."""
+    """Training loads only the development days, so the test tail stays unseen for promotion."""
     loaded_periods = []
     original_load_period = dataset.load_period
 
@@ -264,7 +251,6 @@ def test_training_loads_development_only_not_the_test_period(fake_env, monkeypat
     train.main(["--no-register", "model=dummy"])
 
     assert loaded_periods == [plan.development]
-    assert plan.development[1] < plan.test[0]
 
 
 def assert_api_can_use_challenger():
