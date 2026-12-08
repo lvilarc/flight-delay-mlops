@@ -18,7 +18,10 @@ done
 [[ -n "${HEALTH:-}" ]] || { echo "FAIL: /health did not answer within ${TIMEOUT}s"; exit 1; }
 echo "health: $HEALTH"
 
+REQUEST_ID="smoke-$(date +%s)-$$"
 RESPONSE=$(curl -fsS -X POST "$BASE_URL/classify" -H "Content-Type: application/json" -d '{
+  "request_id": "'"$REQUEST_ID"'",
+  "mode": "sandbox",
   "instances": [{
     "FL_DATE": "2025-05-15", "CRS_DEP_TIME": 930, "CRS_ARR_TIME": 1205,
     "CRS_ELAPSED_TIME": 155.0, "DISTANCE": 950.0, "OP_UNIQUE_CARRIER": "AA",

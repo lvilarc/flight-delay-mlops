@@ -1,0 +1,162 @@
+name: Promote and deploy
+
+# The team explicitly selects an evaluated challenger from the Actions UI. The workflow
+# promotes it to champion, then deploys that exact model with the API image built by CI.
+on:
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "READY version currently assigned to the challenger alias and approved for production"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm3-production-release
+  cancel-in-progress: false
+
+jobs:
+  promote-and-deploy:
+    name: Promote model and deploy API to VM3
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, vm1]
+    environment: production
+    timeout-minutes: 30
+    env:
+      MLFLOW_TRACKING_URI: http://localhost:5000
+      REGISTRY: localhost:5001
+      VM3_HOST: ${{ vars.VM3_HOST }}
+      VM3_USER: ${{ vars.VM3_USER }}
+      VM3_SSH_PRIVATE_KEY: ${{ secrets.VM3_SSH_PRIVATE_KEY }}
+      VM3_KNOWN_HOSTS: ${{ secrets.VM3_KNOWN_HOSTS }}
+      MODEL_VERSION: ${{ inputs.model_version }}
+      API_IMAGE: localhost:5001/flight-api:${{ github.sha }}
+      RELEASE_ARCHIVE: ${{ runner.temp }}/flight-delay-model.tar.gz
+      REMOTE_STAGE: /tmp/flight-delay-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+      SSH_TARGET: ${{ vars.VM3_USER }}@${{ vars.VM3_HOST }}
+
+    steps:
+      - name: Check out the main commit
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.21"
+
+      - name: Install MLflow client dependencies
+        run: uv sync --locked --group train
+
+      - name: Validate challenger and package its exact model version
+        id: prepare
+        run: |
+          [[ "$MODEL_VERSION" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::model_version must be a positive integer."
+            exit 1
+          }
+          uv run --locked python scripts/model_release.py prepare \
+            --version "$MODEL_VERSION" \
+            --output "$RELEASE_ARCHIVE" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Pull the exact API image produced by CI
+        run: docker pull "$API_IMAGE"
+
+      - name: Configure SSH and verify VM3 connectivity
+        id: ssh
+        run: |
+          [[ -n "$VM3_HOST" && -n "$VM3_USER" ]] || {
+            echo "::error::Set the production environment variables VM3_HOST and VM3_USER."
+            exit 1
+          }
+          [[ -n "$VM3_SSH_PRIVATE_KEY" && -n "$VM3_KNOWN_HOSTS" ]] || {
+            echo "::error::Set VM3_SSH_PRIVATE_KEY and VM3_KNOWN_HOSTS in the production environment."
+            exit 1
+          }
+          install -m 0700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$VM3_SSH_PRIVATE_KEY" | tr -d '\r' > "$RUNNER_TEMP/ssh/vm3_key"
+          chmod 0600 "$RUNNER_TEMP/ssh/vm3_key"
+          printf '%s\n' "$VM3_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          chmod 0600 "$RUNNER_TEMP/ssh/known_hosts"
+          ssh -i "$RUNNER_TEMP/ssh/vm3_key" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+            "$SSH_TARGET" 'docker info >/dev/null && test -w /opt/flight-delay-mlops/deploy/vm3 && test -w /opt/flight-delay-mlops/releases'
+          ssh -i "$RUNNER_TEMP/ssh/vm3_key" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+            "$SSH_TARGET" "mkdir -p '$REMOTE_STAGE'"
+
+      - name: Stage image, model, and deployment scripts on VM3
+        run: |
+          set -o pipefail
+          docker image save "$API_IMAGE" | gzip -1 | ssh \
+            -i "$RUNNER_TEMP/ssh/vm3_key" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+            "$SSH_TARGET" 'gzip -dc | docker image load'
+          scp -i "$RUNNER_TEMP/ssh/vm3_key" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+            "$RELEASE_ARCHIVE" deploy/vm3/deploy-release.sh \
+            deploy/vm3/docker-compose.yml scripts/smoke_test_api.sh \
+            "$SSH_TARGET:$REMOTE_STAGE/"
+
+      - name: Promote the approved challenger to champion
+        id: promote
+        env:
+          PREVIOUS_CHAMPION: ${{ steps.prepare.outputs.previous_champion }}
+        run: |
+          uv run --locked python scripts/model_release.py promote \
+            --version "$MODEL_VERSION" \
+            --expected-previous "$PREVIOUS_CHAMPION"
+
+      - name: Deploy and verify on VM3
+        id: deploy
+        run: |
+          ssh -i "$RUNNER_TEMP/ssh/vm3_key" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+            "$SSH_TARGET" \
+            "bash '$REMOTE_STAGE/deploy-release.sh' '$GITHUB_SHA' '$MODEL_VERSION' '$GITHUB_RUN_ID' '$GITHUB_RUN_ATTEMPT'"
+
+      - name: Restore the previous champion if deployment failed
+        if: failure() && steps.promote.outcome == 'success' && steps.deploy.outcome != 'success'
+        env:
+          PREVIOUS_CHAMPION: ${{ steps.prepare.outputs.previous_champion }}
+        run: |
+          uv run --locked python scripts/model_release.py restore \
+            --version "$PREVIOUS_CHAMPION" \
+            --expected-current "$MODEL_VERSION"
+
+      - name: Summarize release
+        if: success()
+        run: |
+          {
+            echo "### VM3 deployment successful"
+            echo "- API image: \`$API_IMAGE\`"
+            echo "- Champion model: \`$MODEL_VERSION\`"
+            echo "- Endpoint: \`http://$VM3_HOST:8080/classify\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary release files and credentials
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/ssh/vm3_key" ]]; then
+            ssh -i "$RUNNER_TEMP/ssh/vm3_key" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
+              "$SSH_TARGET" "rm -rf -- '$REMOTE_STAGE'" \
+              || echo "::warning::Could not remove the temporary staging directory on VM3."
+            rm -f "$RUNNER_TEMP/ssh/vm3_key" "$RUNNER_TEMP/ssh/known_hosts"
+            rmdir "$RUNNER_TEMP/ssh" 2>/dev/null || true
+          fi
+          rm -f "$RELEASE_ARCHIVE"

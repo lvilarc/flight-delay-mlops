@@ -2,7 +2,7 @@
 # while this version is validated on port 8080.
 services:
   api:
-    image: flight-api:leaderboard-contract
+    image: ${API_IMAGE:-flight-api:leaderboard-contract}
     pull_policy: never
     container_name: flight-api-leaderboard
     restart: unless-stopped
@@ -12,5 +12,5 @@ services:
       MODEL_PATH: /app/artifacts/model
       PREDICTION_LOG_DIR: /app/logs
     volumes:
-      - /opt/flight-delay-mlops/model:/app/artifacts/model:ro
+      - ${MODEL_HOST_PATH:-/opt/flight-delay-mlops/model}:/app/artifacts/model:ro
       - /opt/flight-delay-mlops/logs:/app/logs
