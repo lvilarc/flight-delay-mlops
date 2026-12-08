@@ -1,5 +1,7 @@
-# Raw data (large, not versioned)
-data/
+# Raw data: the contents live in DVC on VM1, only the .dvc pointers are in git
+/data/*
+!/data/*.dvc
+!/data/.gitignore
 .vscode/
 
 # Python cache & build
