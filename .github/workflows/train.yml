@@ -37,6 +37,7 @@ concurrency:
 
 env:
   REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
+  DATA_REPO: /opt/flight-delay-mlops             # VM1's clone: holds the data and its data/raw.dvc (D-021)
   DATA_DIR: /opt/flight-delay-mlops/data/raw     # raw BTS CSVs on VM1 (D-010)
   MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
 
@@ -53,6 +54,40 @@ jobs:
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-character sha, got '$COMMIT'"; exit 1; }
           echo "IMAGE=$REGISTRY/flight-train:$COMMIT" >> "$GITHUB_ENV"
           echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
+
+      # Only the commit's data/raw.dvc is needed: the code to train comes from the image.
+      - name: Get the commit's data version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: data/raw.dvc
+          sparse-checkout-cone-mode: false
+
+      # The data on VM1 must be the version the commit records (D-021). The md5 says which version
+      # VM1's clone has checked out; the file count and total size catch CSVs added, removed or
+      # replaced in data/raw without `dvc add`. Commits from before DVC have no data/raw.dvc.
+      - name: Check data version
+        run: |
+          if [[ ! -f data/raw.dvc ]]; then
+            echo "::notice::$COMMIT has no data/raw.dvc (before DVC): data version not checked."
+            exit 0
+          fi
+          field() { awk -v key="$1:" '$1 == key || $2 == key { print $NF; exit }' "$2"; }
+          want=$(field md5 data/raw.dvc)
+          have=$(field md5 "$DATA_REPO/data/raw.dvc")
+          if [[ "$want" != "$have" ]]; then
+            echo "::error::$COMMIT expects data $want, VM1 has $have."
+            echo "::error::On VM1: cd $DATA_REPO && git checkout <branch with that data/raw.dvc> && dvc checkout"
+            exit 1
+          fi
+          files=$(find "$DATA_DIR" -maxdepth 1 -type f | wc -l)
+          bytes=$(find "$DATA_DIR" -maxdepth 1 -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+          if [[ "$files" != "$(field nfiles data/raw.dvc)" || "$bytes" != "$(field size data/raw.dvc)" ]]; then
+            echo "::error::$DATA_DIR has $files files, $bytes bytes; data/raw.dvc records" \
+                 "$(field nfiles data/raw.dvc) files, $(field size data/raw.dvc) bytes. Run dvc status on VM1."
+            exit 1
+          fi
+          echo "DATA_VERSION=dvc-${want%.dir}" >> "$GITHUB_ENV"
 
       - name: Check data and MLflow are reachable
         run: |
@@ -89,7 +124,7 @@ jobs:
           set -f   # overrides are split on spaces but never glob-expanded
           docker run --rm --network host \
             -v "$DATA_DIR":/app/data/raw:ro \
-            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_TRACKING_URI -e DATA_VERSION \
             -e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_RUN_ID \
             "$IMAGE" $REGISTER_FLAG $OVERRIDES | tee train.log
           {

@@ -106,7 +106,14 @@ def _author() -> str:
 
 
 def data_version(raw_dir: str | Path) -> str:
-    """Short hash of the raw file names and sizes: changes when a month is added or re-downloaded."""
+    """The DVC hash of data/raw when given, else a short hash of the raw file names and sizes.
+
+    train.yml passes DATA_VERSION (dvc-<md5> from data/raw.dvc) once it checked the data on VM1
+    matches the commit (D-021). Without it, as on a laptop, the names and sizes hash changes when a
+    month is added or re-downloaded.
+    """
+    if dvc_version := os.getenv("DATA_VERSION"):
+        return dvc_version
     files = sorted(Path(raw_dir).glob("ontime_*.csv"))
     digest = hashlib.sha256()
     for f in files:
