@@ -5,10 +5,11 @@
 # CI validated, and its baked-in commit is what MLflow records.
 #
 # Which commits have an image: every commit on main, and the head commit of every push to an open
-# pull request (D-019). A run from main registers a new version of `flight-delay` and points
-# @challenger at it; promotion to @champion stays a separate, deliberate step (D-006). A run from
-# any other branch is an experiment: it is logged in MLflow like any run (tagged with its branch),
-# but not registered, so it can't move @challenger or ever be promoted.
+# pull request (D-019). A run from main registers a new version of `flight-delay`, with or without
+# overrides, and moves no alias: a version becomes @challenger only when someone picks it on its
+# fold metrics and tests it (Holdout), and @champion only through Promote (D-006). A run from any
+# other branch is an experiment: it is logged in MLflow like any run (tagged with its branch), but
+# not registered, so it can never be tested or promoted.
 #
 # Start it from GitHub: Actions -> Train -> Run workflow, on main or on a branch with an open PR.
 # Optional inputs:

@@ -563,6 +563,7 @@ def isolated_mlflow_registry(tmp_path, monkeypatch):
             train.input_example(X),
             get_spec("lgbm").skops_trusted_types,
         )
+    tracking.set_challenger(str(version))           # as Holdout does once the version is tested
 
     yield mlflow, tracking_uri, str(version), run.info.run_id
 

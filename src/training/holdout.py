@@ -1,8 +1,10 @@
 """Score a registered model on its test period, the days training kept out (D-006).
 
 Training picks a config on the folds; the test period is held out to confirm the finalist before
-someone promotes it. Promotion stays manual: this command only measures and logs, it moves no
-alias. Comparing the test numbers of champion and challenger is what the decision is based on.
+someone promotes it. With --challenger (as the Holdout workflow runs it) the version tested also
+becomes the challenger, unless it is the champion: the challenger is the version someone chose and
+tested. Champion never moves here: promote.py moves it to the challenger, after a person compared
+the test numbers of both.
 
 Everything is logged into the version's own training run:
 
@@ -24,8 +26,8 @@ own training kept out.
 
 Usage (needs MLFLOW_TRACKING_URI and the raw data of the test period):
 
-    python -m src.training.holdout --version 9
-    python -m src.training.holdout --alias challenger
+    python -m src.training.holdout --version 11 --challenger
+    python -m src.training.holdout --alias champion
 """
 
 import argparse
@@ -99,14 +101,18 @@ def evaluate_model(model: Any, config: dict[str, Any], flights: pd.DataFrame,
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Command line: --version or --alias, and --challenger to mark the version tested."""
     parser = argparse.ArgumentParser(description="Score a registered model on its test period and log it to MLflow.")
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--version", help="registered version of flight-delay, e.g. 9")
     which.add_argument("--alias", help="alias of the version, e.g. challenger or champion")
+    parser.add_argument("--challenger", action="store_true",
+                        help="after scoring, make the version the challenger (not if it is the champion)")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
+    """Score the version on its test period, log the report into its run, and optionally mark it challenger."""
     args = parse_args(argv)
     version = tracking.resolve_version(args.version, args.alias)
     run_id = tracking.version_run(version)
@@ -133,6 +139,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     shares = ", ".join(f"{cls} {share:.1%}" for cls, share in report["predicted_shares"].items())
     print(f"v{version} on the test period: macro_f1={metrics['macro_f1']:.3f}, "
           f"expected_cost={metrics['expected_cost']:.3f}; predicted {shares}. Logged to run {run_id}.")
+    if args.challenger:
+        if tracking.set_challenger(version):
+            print(f"v{version} is now {tracking.CHALLENGER_ALIAS}.")
+        else:
+            print(f"v{version} is the {tracking.CHAMPION_ALIAS}: {tracking.CHALLENGER_ALIAS} not moved.")
     return report
 
 
