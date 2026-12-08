@@ -54,6 +54,7 @@ CHALLENGER_ALIAS = "challenger"     # the version chosen and tested (holdout.py 
 CHAMPION_ALIAS = "champion"         # what the API serves; only the challenger can become it (promote.py)
 TESTED_TAG = "test_expected_cost"   # set by log_test_evaluation: a version without it was never tested
 TEST_REPORT = "test_evaluation.json"    # holdout.py's report, an artifact of the version's run
+DRIFT_REFERENCE = "drift_reference.json"    # src/monitoring/reference.py's output, same place
 
 REQUIRED_METRICS = [
     "expected_cost",                # D-011
@@ -336,6 +337,19 @@ def log_test_evaluation(version: str, report: Mapping[str, Any]) -> None:
     for name in ("macro_f1", "expected_cost"):
         client.set_model_version_tag(REGISTERED_MODEL, str(version), f"test_{name}",
                                      f"{report['metrics'][name]:.4f}")
+
+
+def log_version_dict(version: str, data: Mapping[str, Any], name: str) -> None:
+    """Attach a JSON document to a registered version's training run (e.g. the drift reference)."""
+    with mlflow.start_run(run_id=version_run(version)):
+        mlflow.log_dict(dict(data), name)
+
+
+def download_version_files(version: str, names: Sequence[str], dst: str | Path) -> list[Path]:
+    """Download artifacts of a registered version's training run into `dst`, one path per name."""
+    run_id = version_run(version)
+    return [Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=name, dst_path=str(dst)))
+            for name in names]
 
 
 def alias_version(alias: str) -> str | None:
