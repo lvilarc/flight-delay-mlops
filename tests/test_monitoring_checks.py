@@ -69,3 +69,52 @@ def test_an_empty_window_gives_zeros_not_errors():
     assert checks.fallback_share(empty) == 0.0
     assert set(checks.unseen_share(empty, REFERENCE).values()) == {0.0}
     assert checks.null_share(empty, ["ORIGIN"]) == {"ORIGIN": 0.0}
+
+
+def labeled(n_per_carrier=300, right=1.0):
+    """Model answers with labels for two carriers; `right` is AA's share of right predictions (DL is
+    always right). Each carrier has the three classes."""
+    rows = []
+    for carrier in ("AA", "DL"):
+        for i in range(n_per_carrier):
+            truth = ["on_time", "moderate_delay", "severe_delay"][i % 3]
+            ok = carrier == "DL" or i < right * n_per_carrier
+            rows.append({"OP_UNIQUE_CARRIER": carrier, "ORIGIN": "JFK", "source": "model", "label": truth,
+                         "prediction": truth if ok else "on_time"})
+    return pd.DataFrame(rows)
+
+
+TEST_SCORES = {"subgroups": {
+    "OP_UNIQUE_CARRIER": {"AA": {"flights": 9000, "macro_f1": 0.31}, "DL": {"flights": 9000, "macro_f1": 0.33}},
+    "ORIGIN": {"JFK": {"flights": 9000, "macro_f1": 0.30}},
+}}
+
+
+def test_performance_uses_the_training_metric_on_model_answers_with_a_label():
+    data = labeled()
+    data.loc[0, "label"] = None                           # outcome not delivered yet
+    data.loc[1, "source"] = "fallback"                    # a heuristic answer is not the model's
+    result = checks.performance(data)
+    assert result["flights"] == len(data) - 2
+    assert result["macro_f1"] == 1.0
+    assert "recall_severe_delay" in result
+
+
+def test_no_scored_flight_gives_only_the_count():
+    assert checks.performance(labeled().iloc[0:0]) == {"flights": 0}
+
+
+def test_each_group_is_next_to_its_own_test_score():
+    """AA gets a third wrong; DL stays right: only AA's score drops, each against its own baseline."""
+    groups = checks.group_performance(labeled(right=2 / 3), TEST_SCORES)
+    assert groups["OP_UNIQUE_CARRIER"]["DL"] == {"flights": 300, "macro_f1": 1.0, "baseline_macro_f1": 0.33}
+    assert groups["OP_UNIQUE_CARRIER"]["AA"]["macro_f1"] < 1.0
+    assert groups["OP_UNIQUE_CARRIER"]["AA"]["baseline_macro_f1"] == 0.31
+    assert groups["ORIGIN"]["JFK"]["flights"] == 600
+
+
+def test_small_or_new_groups_are_left_out():
+    data = pd.concat([labeled(), labeled(n_per_carrier=50).assign(OP_UNIQUE_CARRIER="NK")])
+    groups = checks.group_performance(data, TEST_SCORES)
+    assert set(groups["OP_UNIQUE_CARRIER"]) == {"AA", "DL"}           # NK: 100 flights and no baseline
+    assert set(checks.group_performance(labeled(n_per_carrier=99), TEST_SCORES)["OP_UNIQUE_CARRIER"]) == set()
