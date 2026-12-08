@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
 
+from src.api.metrics import ApiMetrics
 from src.api.model import PredictionSource, predictor
 from src.api.prediction_log import (
     PredictionLog,
@@ -32,6 +33,19 @@ app = FastAPI(
 
 # Records every flight served and every rejected request (D-013), in $PREDICTION_LOG_DIR
 prediction_log = PredictionLog()
+
+# Prometheus metrics on GET /metrics (D-017). The lambdas read the log and the model at each
+# scrape, so a reloaded model or a replaced log is what gets reported.
+metrics = ApiMetrics()
+metrics.watch(
+    log_failures=lambda: prediction_log.failures,
+    model=lambda: {
+        "model_version": predictor.model_version,
+        "run_id": predictor.run_id,
+        "source": predictor.model_source,
+    },
+)
+app.middleware("http")(metrics.track)
 
 
 def log_predictions(
@@ -167,6 +181,7 @@ async def classify_flights(
 
     request_id = payload.request_id or uuid.uuid4().hex
     mode = payload.mode
+    metrics.count_classified(mode, sources, classifications)
     response.headers["X-Request-ID"] = request_id
     background_tasks.add_task(
         log_predictions,
@@ -203,7 +218,14 @@ async def receive_labels(payload: LabelsRequest) -> dict[str, str]:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not persist leaderboard labels; delivery may be retried",
         )
+    metrics.count_labels(payload.mode, len(payload.labels))
     return {"status": "received"}
+
+
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics() -> Response:
+    """Prometheus metrics of the service (src/api/metrics.py), scraped by Prometheus on VM3."""
+    return metrics.response()
 
 
 @app.get("/", tags=["System"])
@@ -216,4 +238,5 @@ async def root():
         "health_url": "/health",
         "classify_url": "/classify",
         "labels_url": "/labels",
+        "metrics_url": "/metrics",
     }
