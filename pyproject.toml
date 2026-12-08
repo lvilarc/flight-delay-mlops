@@ -21,7 +21,10 @@ serve    = [
     "scikit-learn>=1.5",
     "uvicorn>=0.28",
 ]
-monitor  = []
+monitor  = [              # src/monitoring/job.py on VM3 (evaluate.py needs scikit-learn)
+    "prometheus-client>=0.20",
+    "scikit-learn>=1.5",
+]
 notebook = [
     "ipykernel",
     "matplotlib>=3.11.2",
