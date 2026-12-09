@@ -43,13 +43,24 @@ jobs:
         with:
           version: "0.12.21"
 
+      - name: Locate project root
+        run: |
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
+            -not -path '*/.venv/*' -print -quit)"
+          if [[ -z "$PROJECT_FILE" ]]; then
+            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+          echo "Using project directory: $(dirname "$PROJECT_FILE")"
+
       - name: Install lint dependencies
         run: uv sync --locked --group dev
-        working-directory: ${{ github.workspace }}
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Run Ruff linter
         run: uv run --locked --group dev ruff check .
-        working-directory: ${{ github.workspace }}
+        working-directory: ${{ env.PROJECT_DIR }}
 
   test:
     name: Test Suite
@@ -59,6 +70,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Locate project root
+        run: |
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
+            -not -path '*/.venv/*' -print -quit)"
+          if [[ -z "$PROJECT_FILE" ]]; then
+            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -66,9 +87,11 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked --group dev --group serve --group train --group monitor
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Run Pytest
         run: uv run --locked pytest
+        working-directory: ${{ env.PROJECT_DIR }}
 
   images:
     name: Build, Smoke-Test & Publish Images
@@ -80,8 +103,19 @@ jobs:
         with:
           ref: ${{ env.IMAGE_SHA }}               # the branch's head on a PR, see the top of the file
 
+      - name: Locate project root
+        run: |
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
+            -not -path '*/.venv/*' -print -quit)"
+          if [[ -z "$PROJECT_FILE" ]]; then
+            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+
       - name: Build API image
         run: docker build -f docker/api.Dockerfile -t "$API_IMAGE" .
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Build training image
         env:
@@ -92,9 +126,11 @@ jobs:
             --build-arg GIT_BRANCH="$GIT_BRANCH" \
             --build-arg GIT_DIRTY="$(test -z "$(git status --porcelain)" && echo false || echo true)" \
             .
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Build monitoring image
         run: docker build -f docker/monitor.Dockerfile -t "$MONITOR_IMAGE" .
+        working-directory: ${{ env.PROJECT_DIR }}
 
       # The tests above run in the runner's environment; these check the images themselves
       # (system libraries such as libgomp, the installed dependency groups, the entrypoints).
@@ -106,9 +142,11 @@ jobs:
           port=$(docker port "$name" 8000/tcp | head -n 1 | cut -d: -f2)
           docker exec "$name" python -c "import lightgbm, mlflow, sklearn"
           scripts/smoke_test_api.sh "http://127.0.0.1:$port"
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Smoke-test training image
         run: docker run --rm "$TRAIN_IMAGE" --help
+        working-directory: ${{ env.PROJECT_DIR }}
 
       # Without logs or model files a round fails (and is counted), but /metrics must answer
       - name: Smoke-test monitoring image
@@ -123,6 +161,7 @@ jobs:
           done
           echo "::error::The monitoring image did not serve /metrics within 30 s"
           exit 1
+        working-directory: ${{ env.PROJECT_DIR }}
 
       # Only the training image: a branch can be trained (and compared in MLflow) but never deployed.
       # Its runs are not registered, so they can't become @champion either (train.yml, D-019).
@@ -137,6 +176,7 @@ jobs:
             echo "- \`$TRAIN_IMAGE\`"
             echo "- Train it: Actions -> Train -> Run workflow, branch \`$HEAD_REF\`"
           } >> "$GITHUB_STEP_SUMMARY"
+        working-directory: ${{ env.PROJECT_DIR }}
 
       - name: Publish images
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -153,6 +193,7 @@ jobs:
             echo "- \`$TRAIN_IMAGE\`"
             echo "- \`$MONITOR_IMAGE\`"
           } >> "$GITHUB_STEP_SUMMARY"
+        working-directory: ${{ env.PROJECT_DIR }}
 
       # The registry keeps the published images; local copies would only fill VM1's disk.
       # BuildKit's layer cache is separate from images, so the next build stays fast.
@@ -162,3 +203,4 @@ jobs:
           docker rmi "$API_IMAGE" "$TRAIN_IMAGE" "$MONITOR_IMAGE" \
             "$REGISTRY/flight-api:main" "$REGISTRY/flight-train:main" "$REGISTRY/flight-monitor:main" 2> /dev/null || true
           docker image prune -f
+        working-directory: ${{ env.PROJECT_DIR }}
