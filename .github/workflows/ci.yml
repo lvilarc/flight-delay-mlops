@@ -43,8 +43,13 @@ jobs:
         with:
           version: "0.12.21"
 
+      - name: Install lint dependencies
+        run: uv sync --locked --group dev
+        working-directory: ${{ github.workspace }}
+
       - name: Run Ruff linter
-        run: uv run --locked ruff check .
+        run: uv run --locked --group dev ruff check .
+        working-directory: ${{ github.workspace }}
 
   test:
     name: Test Suite
