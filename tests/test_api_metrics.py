@@ -5,11 +5,12 @@ Counters live for the whole test session, so each test compares a value before a
 
 import pytest
 from fastapi.testclient import TestClient
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry
 
 from src.api import main as api_main
 from src.api import model as api_model
 from src.api.main import app
+from src.api.metrics import ApiMetrics
 from src.api.prediction_log import PredictionLog
 from tests.test_api import VALID_FLIGHT
 
@@ -36,6 +37,15 @@ def test_metrics_endpoint_serves_prometheus_text():
     assert response.headers["content-type"].startswith("text/plain")
     assert "flight_api_model_info" in response.text
     assert "flight_api_log_write_failures_total" in response.text
+
+
+def test_the_series_the_alerts_watch_exist_from_the_start():
+    """A first 500 or fallback after a restart must be an increase Prometheus can see, from 0."""
+    registry = CollectorRegistry()
+    ApiMetrics(registry)
+    assert registry.get_sample_value("flight_api_requests_total", {"endpoint": "/classify", "status": "500"}) == 0
+    assert registry.get_sample_value("flight_api_requests_total", {"endpoint": "/classify", "status": "422"}) == 0
+    assert registry.get_sample_value("flight_api_flights_total", {"mode": "live", "source": "fallback"}) == 0
 
 
 def test_classify_counts_the_request_its_flights_and_their_classes():

@@ -55,6 +55,23 @@ class ApiMetrics:
             "flight_api_predictions", "Classes predicted", ["mode", "prediction"], registry=registry)
         self.labels = Counter(
             "flight_api_labels", "Flight outcomes received on /labels", ["mode"], registry=registry)
+        self._start_at_zero()
+
+    def _start_at_zero(self) -> None:
+        """Publish the series the alerts watch at 0 from the start.
+
+        A labelled counter only appears the first time it is incremented, already at 1, and
+        Prometheus sees no increase in a series it never saw before: the first 500, 422 or fallback
+        answer after each restart would never fire its alert (alert_rules.yml).
+        """
+        for endpoint, status in (("/classify", "500"), ("/classify", "422"), ("/labels", "500"), ("/labels", "503")):
+            self.requests.labels(endpoint, status)
+        for mode in ("live", "sandbox"):
+            for source in ("model", "fallback"):
+                self.flights.labels(mode, source)
+            for prediction in ("on_time", "moderate_delay", "severe_delay"):
+                self.predictions.labels(mode, prediction)
+            self.labels.labels(mode)
 
     def watch(self, log_failures: Callable[[], int], model: Callable[[], dict[str, str | None]]) -> None:
         """Also publish the values the API already keeps: read at each scrape, so they are never stale."""
