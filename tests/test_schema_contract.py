@@ -35,6 +35,12 @@ def test_label_is_never_an_input():
     assert CONFIG["target"]["source_column"] not in SCHEMA_FIELDS
 
 
+def test_history_only_columns_remain_forbidden_inputs():
+    history_only = set(CONFIG["roles"]["history_only"])
+    assert history_only <= FORBIDDEN | {CONFIG["target"]["source_column"]}
+    assert not history_only & SCHEMA_FIELDS
+
+
 def test_yaml_sections_do_not_overlap():
     pairs = {
         "allowed_features & available_not_used": ALLOWED & NOT_USED,
