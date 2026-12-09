@@ -35,6 +35,11 @@ jobs:
     name: Lint & Code Style
     runs-on: [self-hosted, vm1]
     steps:
+      # The runner's workspace is shared with Train, Holdout and Deploy, whose older versions did
+      # sparse checkouts there; checkout keeps sparse mode on, and CI then has no pyproject.toml.
+      - name: Leave sparse mode
+        run: git sparse-checkout disable 2> /dev/null || true
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -51,6 +56,11 @@ jobs:
     needs: lint
     runs-on: [self-hosted, vm1]
     steps:
+      # The runner's workspace is shared with Train, Holdout and Deploy, whose older versions did
+      # sparse checkouts there; checkout keeps sparse mode on, and CI then has no pyproject.toml.
+      - name: Leave sparse mode
+        run: git sparse-checkout disable 2> /dev/null || true
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -70,6 +80,11 @@ jobs:
     needs: test
     runs-on: [self-hosted, vm1]
     steps:
+      # The runner's workspace is shared with Train, Holdout and Deploy, whose older versions did
+      # sparse checkouts there; checkout keeps sparse mode on, and CI then has no pyproject.toml.
+      - name: Leave sparse mode
+        run: git sparse-checkout disable 2> /dev/null || true
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
