@@ -9,7 +9,8 @@
 #
 #   1. model and monitoring become model.prev and monitoring.prev, and the .new folders take
 #      their place;
-#   2. both containers (api, monitor) are recreated with the new images (compose project "flight-api");
+#   2. the containers are recreated: api and monitor with the new images, prometheus and grafana with
+#      the config shipped in prometheus/ and grafana/ (compose project "flight-api");
 #   3. the API's /health must report the new model version and the smoke test must pass on
 #      /classify; the monitor's /metrics must report files of the same version;
 #   4. if a check fails, the previous folders and images are put back and the script exits 1.
@@ -85,6 +86,10 @@ done
 compose "$API_IMAGE" "$MONITOR_IMAGE"
 
 if check "$VERSION"; then
+  # Prometheus and Grafana only watch: a slow start is reported, never a reason to roll back
+  for _ in $(seq 60); do curl -fsS "http://localhost:9090/-/ready" > /dev/null 2>&1 && break; sleep 1; done
+  curl -fsS "http://localhost:9090/-/ready" > /dev/null 2>&1 && echo "prometheus: ready" \
+    || echo "WARNING: Prometheus is not ready (docker logs flight-prometheus)"
   printf 'DEPLOYED_IMAGE=%s\nDEPLOYED_MONITOR_IMAGE=%s\nDEPLOYED_VERSION=%s\n' \
     "$API_IMAGE" "$MONITOR_IMAGE" "$VERSION" > "$STATE"
   for folder in "${FOLDERS[@]}"; do
