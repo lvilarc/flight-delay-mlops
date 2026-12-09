@@ -1,13 +1,13 @@
-# Leaderboard API and its monitoring job on VM3 (D-020, D-022). Deployed by
-# .github/workflows/deploy.yml, which runs deploy/vm3/deploy.sh on VM3 with the images of the
-# latest main commit:
+# The API and its monitoring job, on VM3 (production, the leaderboard's) and VM2 (staging), the
+# same file on both (D-020, D-022, D-023). Deployed by .github/workflows/deploy.yml, which runs
+# deploy/vm3/deploy.sh on the target VM with the images of the latest main commit:
 #
 #   API_IMAGE=<image> MONITOR_IMAGE=<image> \
 #     docker compose -p flight-api -f /opt/flight-delay-mlops/deploy/docker-compose.yml up -d
 #
-# VM3 cannot reach VM1, so the images are loaded into VM3's Docker by the workflow (never pulled).
-# The model and its monitoring files are folders exported from MLflow for the champion, mounted
-# read-only. Port 8080 is the one registered with the leaderboard.
+# Neither VM can reach VM1, so the images are loaded into their Docker by the workflow (never
+# pulled). The model and its monitoring files are folders exported from MLflow (@champion on VM3,
+# @challenger on VM2), mounted read-only. On VM3, port 8080 is the one registered with the leaderboard.
 services:
   api:
     image: ${API_IMAGE:?set API_IMAGE to the image to run}
@@ -26,7 +26,7 @@ services:
   # Monitoring job (Area D, D-015 to D-017): every 15 minutes it reads the API's live logs and the
   # served model's monitoring files, and serves the drift and performance numbers on /metrics.
   # Both folders are read-only: the job never changes what the API writes. The port is bound to
-  # localhost only, for checks from VM3 itself (curl localhost:9105/metrics); Prometheus will
+  # localhost only, for checks from the VM itself (curl localhost:9105/metrics); Prometheus will
   # reach it over the compose network as monitor:9105.
   # The files come from `python -m src.monitoring.bundle --alias champion`, sent by each deploy.
   monitor:

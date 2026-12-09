@@ -9,7 +9,8 @@
 # (src/monitoring/reference.py), then it is scored and becomes @challenger, the candidate Promote can
 # make champion. In that order, a challenger always has both files the monitoring job needs on VM3
 # (test_evaluation.json, drift_reference.json; D-015). Testing the current champion (to give it test
-# numbers) leaves @challenger where it is.
+# numbers) leaves @challenger where it is. After a successful run, Deploy puts @challenger on
+# staging (VM2, D-023), which Promote requires.
 #
 # The image is the latest commit of main, whatever version is scored: the model (pipeline,
 # features, decision rule) comes from the registry and the test period and config from its own

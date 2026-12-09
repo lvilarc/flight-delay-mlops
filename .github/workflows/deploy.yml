@@ -1,57 +1,93 @@
-# Deploy the champion to the leaderboard API on VM3 (VM1 runner, D-022).
+# Deploy a model to staging (VM2) or production (VM3) (VM1 runner, D-022, D-023).
 #
-# Runs after every successful Promote, or by hand (e.g. to ship a new API image with the same
-# champion). VM3 cannot reach VM1's MLflow or registry, so everything starts here, where both are
-# local, and goes to VM3 over SSH:
+#   target       host  model         starts after   on success                on failure
+#   staging      VM2   @challenger   Holdout        challenger marked staged  mark removed
+#   production   VM3   @champion     Promote        -                         @champion rolled back
 #
-#   1. export @champion from MLflow as a folder the API serves (src/training/export.py), and its
+# Staging tests the infrastructure, not the model (D-023): the same images, the same deploy.sh and
+# the same checks as production, run first on a VM nobody depends on. Promote refuses a challenger
+# without a passed staging deploy, so a model that does not load or answer, or an API image it does
+# not work with, is caught on VM2. Run by hand with break_model to see a rollback happen on VM2.
+#
+# Neither VM can reach VM1's MLflow or registry, so everything starts here, where both are local,
+# and goes to the target over SSH:
+#
+#   1. export the alias from MLflow as a folder the API serves (src/training/export.py), and its
 #      two monitoring files (src/monitoring/bundle.py: test evaluation and drift reference);
-#   2. send the API and monitoring images of the latest main commit, only if VM3 lacks them;
-#   3. upload the model, the monitoring files and deploy/vm3/ (compose file, deploy.sh, smoke test);
-#   4. deploy.sh on VM3 swaps both folders, recreates the API and the monitoring job, checks /health
-#      reports the champion's version, /classify answers and the job has that version's files, and
+#   2. send the API and monitoring images of the latest main commit, only if the target lacks them;
+#   3. upload the model, the monitoring files and deploy/vm3/ (compose file, deploy.sh, smoke test),
+#      the same files for both VMs;
+#   4. deploy.sh on the target swaps both folders, recreates the API and the monitoring job, checks
+#      /health reports the version, /classify answers and the job has that version's files, and
 #      rolls back to the previous folders and images if a check fails.
 #
-# When the deploy was started by Promote and fails, @champion is moved back to the version it
-# replaced (promote.py --rollback), so MLflow never names a champion that VM3 does not serve.
-#
-# The SSH key lives only on VM1 (~github-runner/.ssh/deploy_vm3) and VM3 accepts it only for the
-# deploy user and only from VM1's address. Setup: docs/decisions.md, D-022.
+# The SSH key lives only on VM1 (~github-runner/.ssh/deploy_vm3) and both VMs accept it only for
+# the deploy user and only from VM1's address. Setup: docs/decisions.md, D-022 (same on VM2).
 
 name: Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "staging (VM2, @challenger) or production (VM3, @champion)"
+        type: choice
+        options: [staging, production]
+        default: staging
+      break_model:
+        description: "Staging only: corrupt the model files before upload, to see the rollback"
+        type: boolean
+        default: false
   workflow_run:
-    workflows: [Promote]
+    workflows: [Holdout, Promote]
     types: [completed]
 
-# One deploy at a time; a second one waits instead of interrupting a rollback
+# One deploy at a time per target; a second one waits instead of interrupting a rollback
 concurrency:
-  group: deploy
+  group: deploy-${{ inputs.target || (github.event.workflow_run.name == 'Promote' && 'production') || 'staging' }}
   cancel-in-progress: false
 
 env:
   REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
   MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
-  VM3: deploy@10.17.0.233                        # the deploy user on VM3 (D-020, D-022)
-  REMOTE: /opt/flight-delay-mlops                # model, logs and deploy files on VM3
+  VM2: deploy@10.17.0.252                        # staging: the deploy user on VM2 (D-023)
+  VM3: deploy@10.17.0.233                        # production: the deploy user on VM3 (D-020, D-022)
+  REMOTE: /opt/flight-delay-mlops                # model, logs and deploy files, the same path on both
 
 jobs:
   deploy:
-    name: Champion to VM3
-    # After Promote only when it promoted something: a refused promotion changes nothing to deploy
+    name: Deploy to ${{ inputs.target || (github.event.workflow_run.name == 'Promote' && 'production') || 'staging' }}
+    # After Holdout or Promote only when they succeeded: a refused step changes nothing to deploy
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: [self-hosted, vm1]
     timeout-minutes: 30
     steps:
-      - name: Resolve images
+      - name: Resolve target and images
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          BREAK_MODEL: ${{ inputs.break_model }}
+          AFTER: ${{ github.event.workflow_run.name }}
         run: |
           [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::Deploy runs on main only."; exit 1; }
-          echo "API_IMAGE=$REGISTRY/flight-api:$GITHUB_SHA" >> "$GITHUB_ENV"
-          echo "TRAIN_IMAGE=$REGISTRY/flight-train:$GITHUB_SHA" >> "$GITHUB_ENV"
-          echo "MONITOR_IMAGE=$REGISTRY/flight-monitor:$GITHUB_SHA" >> "$GITHUB_ENV"
-          echo "SSH=ssh -i $HOME/.ssh/deploy_vm3 -o BatchMode=yes -o ConnectTimeout=10" >> "$GITHUB_ENV"
+          case "${INPUT_TARGET:-$AFTER}" in
+            staging|Holdout) target=staging host="$VM2" alias=challenger ;;
+            production|Promote) target=production host="$VM3" alias=champion ;;
+            *) echo "::error::Unknown target '${INPUT_TARGET:-$AFTER}'"; exit 1 ;;
+          esac
+          if [[ "$BREAK_MODEL" == "true" && "$target" != staging ]]; then
+            echo "::error::break_model is for staging only: never break production on purpose."
+            exit 1
+          fi
+          {
+            echo "TARGET=$target"
+            echo "HOST=$host"
+            echo "ALIAS=$alias"
+            echo "BREAK_MODEL=${BREAK_MODEL:-false}"
+            echo "API_IMAGE=$REGISTRY/flight-api:$GITHUB_SHA"
+            echo "TRAIN_IMAGE=$REGISTRY/flight-train:$GITHUB_SHA"
+            echo "MONITOR_IMAGE=$REGISTRY/flight-monitor:$GITHUB_SHA"
+            echo "SSH=ssh -i $HOME/.ssh/deploy_vm3 -o BatchMode=yes -o ConnectTimeout=10"
+          } >> "$GITHUB_ENV"
 
       - name: Get the deploy files
         uses: actions/checkout@v4
@@ -61,10 +97,10 @@ jobs:
             scripts/smoke_test_api.sh
           sparse-checkout-cone-mode: false
 
-      - name: Check MLflow and VM3 are reachable
+      - name: Check MLflow and the target are reachable
         run: |
           curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "::error::MLflow not reachable"; exit 1; }
-          $SSH "$VM3" true || { echo "::error::Cannot SSH to $VM3 with ~/.ssh/deploy_vm3 (setup: D-022)"; exit 1; }
+          $SSH "$HOST" true || { echo "::error::Cannot SSH to $HOST with ~/.ssh/deploy_vm3 (setup: D-022)"; exit 1; }
 
       - name: Pull images
         run: |
@@ -75,53 +111,90 @@ jobs:
             }
           done
 
+      # Holdout on the champion leaves @challenger as it was, possibly unset: then staging has
+      # nothing to deploy, which is not an error
+      - name: Find the version
+        id: version
+        run: |
+          version=$(docker run --rm --network host -e MLFLOW_TRACKING_URI --entrypoint python "$TRAIN_IMAGE" \
+            -c "from src.training import tracking; print(tracking.alias_version('$ALIAS') or '')")
+          if [[ -z "$version" ]]; then
+            echo "No @$ALIAS in the registry: nothing to deploy to $TARGET." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "found=$([[ -n "$version" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       # The training image has the MLflow client and src/; it writes the folders as the runner's user.
-      # The bundle fails if the champion has no drift reference: run Holdout on it first.
-      - name: Export the champion and its monitoring files
+      # The bundle fails if the version has no drift reference: run Holdout on it first.
+      - name: Export the model and its monitoring files
+        if: steps.version.outputs.found == 'true'
         run: |
           rm -rf export && mkdir export
           docker run --rm --network host -e MLFLOW_TRACKING_URI -e HOME=/tmp \
             --user "$(id -u):$(id -g)" -v "$PWD/export":/export \
-            --entrypoint python "$TRAIN_IMAGE" -m src.training.export --alias champion --out /export/model
+            --entrypoint python "$TRAIN_IMAGE" -m src.training.export --alias "$ALIAS" --out /export/model
           docker run --rm --network host -e MLFLOW_TRACKING_URI -e HOME=/tmp \
             --user "$(id -u):$(id -g)" -v "$PWD/export":/export \
-            --entrypoint python "$TRAIN_IMAGE" -m src.monitoring.bundle --alias champion --out /export/monitoring
+            --entrypoint python "$TRAIN_IMAGE" -m src.monitoring.bundle --alias "$ALIAS" --out /export/monitoring
           echo "VERSION=$(tr -d '[:space:]' < export/model/.model_version)" >> "$GITHUB_ENV"
 
-      - name: Send the images to VM3
+      # A model whose files are empty: the API cannot load it and falls back to the heuristic, so
+      # /health stops reporting the version and deploy.sh must roll back (D-023)
+      - name: Break the model (rollback test)
+        if: steps.version.outputs.found == 'true' && env.BREAK_MODEL == 'true'
+        run: |
+          find export/model -type f ! -name MLmodel ! -name .model_version -exec truncate -s 0 {} +
+          echo "### Rollback test: the model files of v$VERSION were emptied on purpose" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send the images to the target
+        if: steps.version.outputs.found == 'true'
         run: |
           for image in "$API_IMAGE" "$MONITOR_IMAGE"; do
-            if $SSH "$VM3" docker image inspect "$image" > /dev/null 2>&1; then
-              echo "VM3 already has $image"
+            if $SSH "$HOST" docker image inspect "$image" > /dev/null 2>&1; then
+              echo "$TARGET already has $image"
             else
-              docker save "$image" | gzip -1 | $SSH "$VM3" 'gunzip | docker load'
+              docker save "$image" | gzip -1 | $SSH "$HOST" 'gunzip | docker load'
             fi
           done
 
       - name: Upload the model, monitoring files and deploy files
+        if: steps.version.outputs.found == 'true'
         run: |
           for folder in model monitoring; do
-            tar -C "export/$folder" -cz . | $SSH "$VM3" \
+            tar -C "export/$folder" -cz . | $SSH "$HOST" \
               "rm -rf $REMOTE/$folder.new && mkdir -p $REMOTE/$folder.new && tar -xz -C $REMOTE/$folder.new"
           done
-          tar -cz -C deploy/vm3 docker-compose.yml deploy.sh -C ../../scripts smoke_test_api.sh | $SSH "$VM3" \
+          tar -cz -C deploy/vm3 docker-compose.yml deploy.sh -C ../../scripts smoke_test_api.sh | $SSH "$HOST" \
             "mkdir -p $REMOTE/deploy && tar -xz -C $REMOTE/deploy"
 
-      - name: Deploy on VM3
+      - name: Deploy on the target
         id: deploy
+        if: steps.version.outputs.found == 'true'
         run: |
           set -o pipefail
-          $SSH "$VM3" bash "$REMOTE/deploy/deploy.sh" "$API_IMAGE" "$MONITOR_IMAGE" "$VERSION" | tee deploy.log
+          $SSH "$HOST" bash "$REMOTE/deploy/deploy.sh" "$API_IMAGE" "$MONITOR_IMAGE" "$VERSION" | tee deploy.log
           {
-            echo "### Deployed to VM3"
-            echo "- Model: \`flight-delay\` v$VERSION (@champion), with its monitoring files"
+            echo "### Deployed to $TARGET (${HOST#*@})"
+            echo "- Model: \`flight-delay\` v$VERSION (@$ALIAS), with its monitoring files"
             echo "- Images: \`$API_IMAGE\`, \`$MONITOR_IMAGE\`"
             echo "- Result: \`$(tail -n 1 deploy.log)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Promote requires this mark (D-023). A real staging failure removes an older mark; a broken
+      # model on purpose says nothing about the version, so the mark is left as it was.
+      - name: Record the staging result
+        if: always() && env.TARGET == 'staging' && env.BREAK_MODEL != 'true' && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure')
+        env:
+          OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          set -o pipefail
+          if [[ "$OUTCOME" == success ]]; then mark=(--staged "$VERSION" --image "$API_IMAGE"); else mark=(--unstaged "$VERSION"); fi
+          docker run --rm --network host -e MLFLOW_TRACKING_URI \
+            --entrypoint python "$TRAIN_IMAGE" -m src.training.promote "${mark[@]}" | tee staged.log
+          echo "- Staging: \`$(tail -n 1 staged.log)\`" >> "$GITHUB_STEP_SUMMARY"
+
       # Only after Promote: a manual redeploy of the same champion must not move the alias
       - name: Roll back @champion
-        if: failure() && steps.deploy.outcome == 'failure' && github.event_name == 'workflow_run'
+        if: failure() && env.TARGET == 'production' && steps.deploy.outcome == 'failure' && github.event_name == 'workflow_run'
         run: |
           set -o pipefail
           docker run --rm --network host -e MLFLOW_TRACKING_URI \
