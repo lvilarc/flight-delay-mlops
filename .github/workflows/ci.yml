@@ -45,14 +45,13 @@ jobs:
 
       - name: Locate project root
         run: |
-          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
-            -not -path '*/.venv/*' -print -quit)"
-          if [[ -z "$PROJECT_FILE" ]]; then
-            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+          PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
+            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
             exit 1
           fi
-          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
-          echo "Using project directory: $(dirname "$PROJECT_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Using project directory: $PROJECT_DIR"
 
       - name: Install lint dependencies
         run: uv sync --locked --group dev
@@ -72,13 +71,12 @@ jobs:
 
       - name: Locate project root
         run: |
-          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
-            -not -path '*/.venv/*' -print -quit)"
-          if [[ -z "$PROJECT_FILE" ]]; then
-            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+          PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
+            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
             exit 1
           fi
-          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -105,13 +103,12 @@ jobs:
 
       - name: Locate project root
         run: |
-          PROJECT_FILE="$(find "$GITHUB_WORKSPACE" -type f -name pyproject.toml \
-            -not -path '*/.venv/*' -print -quit)"
-          if [[ -z "$PROJECT_FILE" ]]; then
-            echo "::error::Could not find pyproject.toml under $GITHUB_WORKSPACE"
+          PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
+            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
             exit 1
           fi
-          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Build API image
         run: docker build -f docker/api.Dockerfile -t "$API_IMAGE" .
