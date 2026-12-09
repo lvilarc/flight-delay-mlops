@@ -46,8 +46,11 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
-            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
+            echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
+            git -C "$PROJECT_DIR" ls-files --error-unmatch pyproject.toml || true
+            git -C "$PROJECT_DIR" status --short
             exit 1
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
@@ -72,8 +75,11 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
-            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
+            echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
+            git -C "$PROJECT_DIR" ls-files --error-unmatch pyproject.toml || true
+            git -C "$PROJECT_DIR" status --short
             exit 1
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
@@ -104,8 +110,11 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
-            echo "::error::pyproject.toml is missing from repository root $PROJECT_DIR"
+            echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
+            git -C "$PROJECT_DIR" ls-files --error-unmatch pyproject.toml || true
+            git -C "$PROJECT_DIR" status --short
             exit 1
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
