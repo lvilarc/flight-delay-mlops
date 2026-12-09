@@ -46,6 +46,8 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" ls-files -z |
+            git -C "$PROJECT_DIR" update-index --no-skip-worktree -z --stdin
           git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
             echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
@@ -75,6 +77,8 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" ls-files -z |
+            git -C "$PROJECT_DIR" update-index --no-skip-worktree -z --stdin
           git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
             echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
@@ -110,6 +114,8 @@ jobs:
       - name: Locate project root
         run: |
           PROJECT_DIR="$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)"
+          git -C "$PROJECT_DIR" ls-files -z |
+            git -C "$PROJECT_DIR" update-index --no-skip-worktree -z --stdin
           git -C "$PROJECT_DIR" checkout-index --all --force
           if [[ ! -f "$PROJECT_DIR/pyproject.toml" ]]; then
             echo "::error::pyproject.toml is tracked in the PR commit but missing from the runner worktree at $PROJECT_DIR"
