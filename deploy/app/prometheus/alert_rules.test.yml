@@ -1,7 +1,7 @@
 # Unit tests of alert_rules.yml: given these series, this alert fires (or not) at that time.
 # Run in CI, and by hand from the repository root:
 #
-#   docker run --rm -v "$PWD/deploy/vm3/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#   docker run --rm -v "$PWD/deploy/app/prometheus:/etc/prometheus:ro" --entrypoint promtool \
 #     prom/prometheus:v3.5.0 test rules /etc/prometheus/alert_rules.test.yml
 #
 # Series notation: 'a+bxN' is a, then N more samples each b higher, one per interval (1m here).

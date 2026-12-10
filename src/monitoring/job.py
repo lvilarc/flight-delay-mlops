@@ -15,7 +15,7 @@ wrong numbers, so it raises an alarm instead.
 A window that does not exist yet (fewer than 7 dates, or labels still on their way) leaves its
 gauges empty (NaN) rather than reporting a number from fewer dates.
 
-Usage (on VM3, in its own container next to the API; see deploy/vm3/docker-compose.yml):
+Usage (on VM3, in its own container next to the API; see deploy/app/docker-compose.yml):
 
     python -m src.monitoring.job
 

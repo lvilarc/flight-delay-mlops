@@ -1,5 +1,5 @@
 # Prometheus on VM3 (D-017): scrapes the API and the monitoring job over the compose network and
-# evaluates the alert rules of alert_rules.yml. Shipped with deploy/vm3/ by the Deploy workflow.
+# evaluates the alert rules of alert_rules.yml. Shipped with deploy/app/ by the Deploy workflow.
 global:
   scrape_interval: 30s          # the API answers one leaderboard request every 30 min; the job
   evaluation_interval: 30s      # recomputes every 15 min: 30 s is plenty for both

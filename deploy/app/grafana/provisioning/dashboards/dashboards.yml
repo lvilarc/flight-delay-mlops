@@ -1,4 +1,4 @@
-# Dashboards are files in the repository (deploy/vm3/grafana/dashboards), loaded at startup:
+# Dashboards are files in the repository (deploy/app/grafana/dashboards), loaded at startup:
 # a change goes through a PR like the code, and a recreated container keeps them.
 apiVersion: 1
 providers:
