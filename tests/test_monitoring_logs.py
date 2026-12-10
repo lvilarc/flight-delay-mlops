@@ -91,6 +91,11 @@ def test_performance_waits_for_the_labels_of_a_date():
     assert sorted(windows.performance_window(flights)["FL_DATE"].unique()) == DAYS[:7]
 
 
+def test_performance_starts_with_the_first_labelled_date():
+    window = windows.performance_window(flights_on(DAYS[:3]))     # only 2 complete dates
+    assert sorted(window["FL_DATE"].unique()) == DAYS[:2]
+
+
 def test_one_lost_label_does_not_hold_a_date_back():
     flights = flights_on(DAYS[:8], labeled=0.99)
     window = windows.performance_window(flights)
