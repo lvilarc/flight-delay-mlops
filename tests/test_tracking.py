@@ -73,7 +73,7 @@ def test_full_run_follows_d006(store, model_and_data):
     assert logged.data.params["decision_rule"] == "min_cost"
     assert logged.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"
     assert set(tracking.REQUIRED_METRICS) <= set(logged.data.metrics)
-    for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
+    for tag in ("git_commit", "git_branch", "author", "data_version"):
         assert tag in logged.data.tags
     assert logged.data.tags["data_version"].startswith("1files-")
 
@@ -96,7 +96,7 @@ def test_fold_run_is_nested_with_the_parent_tags(store):
     assert logged.data.tags["mlflow.parentRunId"] == parent.info.run_id
     assert logged.data.params["fold"] == "2"
     assert logged.data.params["val_end"] == "2022-11-06"
-    for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
+    for tag in ("git_commit", "git_branch", "author", "data_version"):
         assert tag in logged.data.tags
 
 
@@ -148,7 +148,7 @@ def test_data_version_prefers_the_dvc_hash(tmp_path, monkeypatch):
 def no_git(monkeypatch):
     """No git and no lineage env vars, as in a training image built without the build args."""
     monkeypatch.setattr(tracking, "_git", lambda *args: None)
-    for var in ("GIT_COMMIT", "GIT_BRANCH", "GIT_DIRTY", "GITHUB_HEAD_REF", "GITHUB_REF_NAME", "GITHUB_ACTIONS"):
+    for var in ("GIT_COMMIT", "GIT_BRANCH", "GITHUB_HEAD_REF", "GITHUB_REF_NAME", "GITHUB_ACTIONS"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -157,26 +157,14 @@ def test_baked_lineage_wins_over_git(monkeypatch):
     monkeypatch.setattr(tracking, "_git", lambda *args: "from-git")
     monkeypatch.setenv("GIT_COMMIT", "abc123")
     monkeypatch.setenv("GIT_BRANCH", "main")
-    monkeypatch.setenv("GIT_DIRTY", "false")
     assert tracking._git_commit() == "abc123"
     assert tracking._git_branch() == "main"
-    assert tracking._git_dirty() == "false"
 
 
 def test_lineage_without_git_is_unknown(no_git):
-    """Without git or the baked values the tags say unknown; git_dirty never claims clean code."""
+    """Without git or the baked values the tags say unknown."""
     assert tracking._git_commit() == "unknown"
     assert tracking._git_branch() == "unknown"
-    assert tracking._git_dirty() == "unknown"
-
-
-def test_git_dirty_from_git(monkeypatch):
-    """With git, git_dirty is true when there are uncommitted changes and false when there are none."""
-    monkeypatch.delenv("GIT_DIRTY", raising=False)
-    monkeypatch.setattr(tracking, "_git", lambda *args: " M src/training/train.py")
-    assert tracking._git_dirty() == "true"
-    monkeypatch.setattr(tracking, "_git", lambda *args: "")
-    assert tracking._git_dirty() == "false"
 
 
 def test_ci_refuses_unknown_commit(store, no_git, monkeypatch):
@@ -264,12 +252,14 @@ def test_a_document_logged_on_a_version_can_be_downloaded_back(store, model_and_
     assert path.read_text().strip().startswith("{")
 
 
-def registered_and_tested(store, model, X, expected_cost=0.3):
-    """A registered version that went through Holdout: it has test numbers and is the challenger."""
+def registered_and_tested(store, model, X, expected_cost=0.3, staged=True):
+    """A registered version that went through Holdout (test numbers, challenger) and, by default, staging."""
     version, _ = register_version(store, model, X)
     report = {"metrics": all_metrics(expected_cost), "confusion": [[1, 0, 0]] * 3, "flights": 3}
     tracking.log_test_evaluation(version, report)
     assert tracking.set_challenger(version)
+    if staged:
+        tracking.mark_staged(version, "flight-api:test")
     return version
 
 
@@ -327,3 +317,21 @@ def test_rollback_puts_the_previous_champion_back(store, model_and_data):
     assert tracking.rollback_champion() == (first, second)
     assert tracking.alias_version(tracking.CHAMPION_ALIAS) == first
     assert tracking.alias_version(tracking.CHALLENGER_ALIAS) == second
+
+
+def test_promote_needs_a_passed_staging_deploy(store, model_and_data):
+    """A challenger never deployed to staging, or whose last staging deploy failed, is not promoted."""
+    model, X = model_and_data
+    version = registered_and_tested(store, model, X, staged=False)
+    with pytest.raises(RuntimeError, match="staging deploy"):
+        tracking.promote_challenger()
+
+    tracking.mark_staged(version, "flight-api:abc")
+    tracking.mark_staged(version, None)
+    with pytest.raises(RuntimeError, match="staging deploy"):
+        tracking.promote_challenger()
+
+    tracking.mark_staged(version, "flight-api:def")
+    assert tracking.promote_challenger() == (version, None)
+    tags = mlflow.MlflowClient().get_model_version(tracking.REGISTERED_MODEL, version).tags
+    assert tags[tracking.STAGED_TAG] == "flight-api:def"
