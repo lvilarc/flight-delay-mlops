@@ -38,6 +38,8 @@ roles:
   monitoring_groups:               # subgroup metrics (assignment, section 3C)
     - OP_UNIQUE_CARRIER            # operating airline
     - ORIGIN                       # origin airport
+  history_only:                    # may be aggregated over past flights, never used as a raw input
+    - ARR_DELAY
 
 # ----- Features a model may use (each model picks a subset in its training config)
 allowed_features:

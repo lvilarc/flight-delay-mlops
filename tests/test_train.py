@@ -10,7 +10,7 @@ import yaml
 mlflow = pytest.importorskip("mlflow")  # only installed with the train group
 pytest.importorskip("lightgbm")
 
-from src.training import dataset, splits, train
+from src.training import dataset, history_experiment, splits, train
 from src.training.labels import CLASSES
 
 
@@ -89,6 +89,34 @@ def test_load_period_keeps_only_its_days_sorted_and_rows_in_cuts_by_day(tmp_path
     assert list(dataset.rows_in(loaded, (date(2022, 1, 10), date(2022, 1, 15))).FL_DATE.dt.day) == [10, 15]
     assert {"ARR_DELAY", "CANCELLED", "DIVERTED"}.isdisjoint(loaded.columns)
     assert "target" in loaded.columns
+
+
+def test_load_period_can_return_only_configured_history_columns(tmp_path):
+    pd.DataFrame({
+        "FL_DATE": ["1/1/2022 12:00:00 AM"],
+        "DISTANCE": [100.0],
+        "ARR_DELAY": [25.0],
+        "CANCELLED": [0.0],
+        "DIVERTED": [0.0],
+    }).to_csv(tmp_path / "ontime_2022_01.csv", index=False)
+
+    loaded = dataset.load_period(
+        (date(2022, 1, 1), date(2022, 1, 1)),
+        ["DISTANCE"],
+        tmp_path,
+        history_only=["ARR_DELAY"],
+    )
+    assert loaded["ARR_DELAY"].tolist() == [25.0]
+    assert loaded["target"].tolist() == ["moderate_delay"]
+    assert "ARR_DELAY" not in dataset.load_period(
+        (date(2022, 1, 1), date(2022, 1, 1)), ["DISTANCE"], tmp_path
+    )
+
+
+def test_load_period_rejects_non_history_only_columns(tmp_path):
+    with pytest.raises(ValueError, match="history_only"):
+        dataset.load_period((date(2022, 1, 1), date(2022, 1, 1)), ["DISTANCE"], tmp_path,
+                            history_only=["ARR_TIME"])
 
 
 def test_feature_groups_rejects_columns_that_are_not_allowed():
@@ -228,6 +256,25 @@ def test_no_register_logs_the_model_but_leaves_the_registry_alone(fake_env):
     latest = runs[0]
     assert latest.info.run_id != registered_run(version).info.run_id
     assert mlflow.pyfunc.load_model(f"runs:/{latest.info.run_id}/model") is not None
+
+
+def test_history_experiment_logs_metrics_without_logging_or_registering_model(fake_env):
+    """Research runs compare folds but do not produce a production-eligible model."""
+    run_id, metrics = history_experiment.run([
+        "--variant", "origin-7d",
+        "models.lgbm.class_weight=balanced",
+        "models.lgbm.n_estimators=5",
+        "models.lgbm.min_child_samples=2",
+        "decision.rule=argmax",
+    ])
+
+    client = mlflow.MlflowClient()
+    run = client.get_run(run_id)
+    assert run.data.metrics["macro_f1"] == pytest.approx(metrics["macro_f1"])
+    assert run.data.params["history_variant"] == "origin-7d"
+    assert run.data.tags["production_candidate"] == "false"
+    assert "model" not in {artifact.path for artifact in client.list_artifacts(run_id)}
+    assert not client.search_model_versions("name = 'flight-delay'")
 
 
 def test_unknown_split_strategy_fails_before_loading(fake_env):

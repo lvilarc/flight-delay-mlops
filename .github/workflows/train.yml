@@ -1,4 +1,4 @@
-# Train a model and register it in MLflow (self-hosted runner on VM1, D-010).
+# Train a model or run an offline history-feature experiment in MLflow (VM1, D-010).
 #
 # Pulls the training image that CI built, smoke-tested and published (D-012), and runs it next to
 # the data and the MLflow server on VM1. Nothing is rebuilt here: the image that trains is the one
@@ -11,11 +11,16 @@
 # other branch is an experiment: it is logged in MLflow like any run (tagged with its branch), but
 # not registered, so it can never be tested or promoted.
 #
-# Start it from GitHub: Actions -> Train -> Run workflow, on main or on a branch with an open PR.
+# History experiment mode always runs src.training.history_experiment and never logs/registers a model.
+# To test new code: push a branch, open a PR to main (do not merge), wait for CI to publish the
+# branch-head image, then Actions -> Train -> Run workflow on that PR branch and select history mode.
+# The current image is used; change "commit" only if deliberately testing an older published image.
 # Optional inputs:
-#   commit    - train an older commit (default: the latest commit of the chosen branch)
-#   overrides - config changes, e.g. `model=logreg models.logreg.C=0.1`
-#               (same syntax as python -m src.training.train)
+#   mode                  - normal training or historical-feature experiment
+#   history_variant       - baseline, origin-7d, carrier-7d, etc. (history mode only)
+#   history_overrides     - common model settings for history comparisons
+#   commit                - use an older commit/image (default: the latest commit of the chosen branch)
+#   overrides             - normal-training config changes
 
 name: Train
 
@@ -27,9 +32,37 @@ on:
         required: false
         default: ""
       overrides:
-        description: "Config overrides, space-separated key=value (empty = configs/train.yaml as is)"
+        description: "Normal training only: config overrides, space-separated key=value"
         required: false
         default: ""
+      mode:
+        description: "Choose normal training or a non-deployable historical-feature experiment"
+        required: true
+        type: choice
+        options:
+          - train
+          - history
+        default: train
+      history_variant:
+        description: "Historical-feature variant (history mode only)"
+        required: true
+        type: choice
+        options:
+          - baseline
+          - origin-7d
+          - origin-30d
+          - origin-all
+          - destination-7d
+          - destination-30d
+          - destination-all
+          - carrier-7d
+          - carrier-30d
+          - carrier-all
+        default: baseline
+      history_overrides:
+        description: "History mode model settings; keep identical across variants"
+        required: true
+        default: "models.lgbm.class_weight=balanced decision.rule=argmax"
 
 # One training at a time on VM1; a second request waits instead of killing a run in progress
 concurrency:
@@ -44,7 +77,7 @@ env:
 
 jobs:
   train:
-    name: Train and register
+    name: Train or experiment
     runs-on: [self-hosted, vm1]
     timeout-minutes: 360
     steps:
@@ -110,18 +143,23 @@ jobs:
 
       # The branch comes from the image (baked in by CI), not from the branch picked in the UI:
       # the `commit` input can name any sha, and only the image knows which branch built it.
-      - name: Register only from main
+      - name: Check image branch
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           branch=$(docker run --rm --entrypoint printenv "$IMAGE" GIT_BRANCH || true)   # empty: not main
-          if [[ "$branch" == "main" ]]; then
+          echo "BRANCH=$branch" >> "$GITHUB_ENV"
+          if [[ "$MODE" == "history" ]]; then
+            echo "::notice::History experiment mode: research run only; no model is logged or registered."
+          elif [[ "$branch" == "main" ]]; then
             echo "REGISTER_FLAG=" >> "$GITHUB_ENV"
           else
             echo "REGISTER_FLAG=--no-register" >> "$GITHUB_ENV"
             echo "::notice::Image built from branch '$branch': experiment run, the model is not registered."
           fi
-          echo "BRANCH=$branch" >> "$GITHUB_ENV"
 
-      - name: Train
+      - name: Train and register if main
+        if: inputs.mode == 'train'
         env:
           OVERRIDES: ${{ inputs.overrides }}
         run: |
@@ -137,6 +175,29 @@ jobs:
             echo "- Image: \`$IMAGE\` (branch \`$BRANCH\`)"
             echo "- Overrides: \`${OVERRIDES:-none}\`"
             echo "- Result: \`$(tail -n 1 train.log)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run historical-feature experiment
+        if: inputs.mode == 'history'
+        env:
+          HISTORY_VARIANT: ${{ inputs.history_variant }}
+          HISTORY_OVERRIDES: ${{ inputs.history_overrides }}
+        run: |
+          set -o pipefail
+          set -f   # overrides are split on spaces but never glob-expanded
+          docker run --rm --network host \
+            -v "$DATA_DIR":/app/data/raw:ro \
+            -e MLFLOW_TRACKING_URI -e DATA_VERSION \
+            -e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_RUN_ID \
+            --entrypoint python "$IMAGE" \
+            -m src.training.history_experiment --variant "$HISTORY_VARIANT" $HISTORY_OVERRIDES | tee history-experiment.log
+          {
+            echo "### Historical-feature experiment"
+            echo "- Variant: \`$HISTORY_VARIANT\`"
+            echo "- Image: \`$IMAGE\` (branch \`$BRANCH\`)"
+            echo "- Overrides: \`$HISTORY_OVERRIDES\`"
+            echo "- Result: \`$(tail -n 1 history-experiment.log)\`"
+            echo "- Model registration: none (research-only)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove local image
