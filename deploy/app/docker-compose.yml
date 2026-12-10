@@ -1,6 +1,6 @@
 # The API, its monitoring job, Prometheus and Grafana, on VM3 (production, the leaderboard's) and
 # VM2 (staging), the same file on both (D-017, D-020, D-022, D-023). Deployed by
-# .github/workflows/deploy.yml, which runs deploy/vm3/deploy.sh on the target VM with the images of
+# .github/workflows/deploy.yml, which runs deploy/app/deploy.sh on the target VM with the images of
 # the latest main commit:
 #
 #   API_IMAGE=<image> MONITOR_IMAGE=<image> \
