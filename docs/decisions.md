@@ -224,7 +224,14 @@
   - **Drift alone never triggers retraining.** It is an early warning to investigate. Retraining (bonus) is triggered only when the labels confirm that performance dropped.
   - Alert rules are **written in files in the repository** and loaded at startup ("alerts as code"), not created in the Grafana UI.
 - **Why:** Drift says the data changed, not that the model got worse: more flights to Florida in December raise the PSI of `DEST`, but if the model handles them well, retraining is wasted work and may replace a good model with a worse one. Rules in git are reviewed in PRs and survive a rebuilt container.
-- **Status:** Provisional. Numeric limits (error rate, latency, metric margins) will be set from the notebook and from load tests; PSI thresholds follow D-015.
+- **Update (2026-12-09), limits and implementation:** the rules are `deploy/vm3/prometheus/alert_rules.yml`, evaluated by Prometheus on VM3 next to the API and the monitoring job (same compose project, D-022). They are unit-tested with `promtool test rules` in CI, and every alert carries the `action` to take. The limits come from `notebooks/04_alert_thresholds.ipynb`:
+  - **Performance:** window macro-F1 more than **0.03** below the test baseline → `warning`, more than **0.05** → `critical`. On its test period, the champion's 104 windows of 7 dates were at most 0.02 below its whole-period score.
+  - **Subgroups:** a carrier or airport (N ≥ 200) more than **0.08** below its own test score → `warning`. Healthy subgroups dropped at most 0.07, and with about 100 subgroups a percentile-based margin would keep one of them firing.
+  - **Latency:** p95 of `/classify` above **2.5 s** over 30 minutes → `warning`. A request of 1,000 flights takes about 0.14 s.
+  - **Service alerts look at the last hour and fire on any occurrence**, instead of "holding for 5 minutes". The leaderboard sends one request every 30 minutes, so a 5-minute rate is empty most of the time, and one failed request is 1,000 flights lost, not a spike. This covers a 5xx, a live flight answered by the fallback and a lost log line (`critical`), and a 422 on `/classify` (`warning`).
+  - **Added:** API or job down, a monitoring round failing or late, `version_mismatch` (`critical`), and no live flight for 3 hours (`warning`: the leaderboard paused, or the API is unreachable from it).
+  - Alerts are seen in Prometheus and on the Grafana dashboard (`deploy/vm3/grafana/`, also a file in the repository), both on VM3's localhost and reached over SSH like MLflow. Notifications (e.g. a Discord webhook) are not set up: they need a secret on VM3.
+- **Status:** Implemented (2026-12-09).
 - **Owner:** Bernardo (Area D)
 
 ## D-019: Train from a branch before merging (2026-11-25)

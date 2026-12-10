@@ -15,8 +15,8 @@
 #   1. export the alias from MLflow as a folder the API serves (src/training/export.py), and its
 #      two monitoring files (src/monitoring/bundle.py: test evaluation and drift reference);
 #   2. send the API and monitoring images of the latest main commit, only if the target lacks them;
-#   3. upload the model, the monitoring files and deploy/vm3/ (compose file, deploy.sh, smoke test),
-#      the same files for both VMs;
+#   3. upload the model, the monitoring files and deploy/vm3/ (compose file, deploy.sh, Prometheus
+#      and Grafana config) with the smoke test, the same files for both VMs;
 #   4. deploy.sh on the target swaps both folders, recreates the API and the monitoring job, checks
 #      /health reports the version, /classify answers and the job has that version's files, and
 #      rolls back to the previous folders and images if a check fails.
@@ -166,7 +166,9 @@ jobs:
             tar -C "export/$folder" -cz . | $SSH "$HOST" \
               "rm -rf $REMOTE/$folder.new && mkdir -p $REMOTE/$folder.new && tar -xz -C $REMOTE/$folder.new"
           done
-          tar -cz -C deploy-files/deploy/vm3 docker-compose.yml deploy.sh -C ../../scripts smoke_test_api.sh | $SSH "$HOST" \
+          # deploy/vm3: compose file, deploy.sh, Prometheus config and rules, Grafana provisioning
+          tar -cz -C deploy-files/deploy/vm3 docker-compose.yml deploy.sh prometheus grafana \
+            -C ../../scripts smoke_test_api.sh | $SSH "$HOST" \
             "mkdir -p $REMOTE/deploy && tar -xz -C $REMOTE/deploy"
 
       - name: Deploy on the target

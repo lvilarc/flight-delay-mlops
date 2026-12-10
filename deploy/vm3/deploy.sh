@@ -6,14 +6,17 @@
 #
 # Before calling it, the workflow has loaded both images into the VM's Docker, put the exported model
 # in $ROOT/model.new, the champion's monitoring files in $ROOT/monitoring.new, and this folder's
-# files (this script, docker-compose.yml, smoke_test_api.sh) in $ROOT/deploy. Then:
+# files (this script, docker-compose.yml, smoke_test_api.sh, the Prometheus and Grafana config) in
+# $ROOT/deploy. Then:
 #
 #   1. model and monitoring become model.prev and monitoring.prev, and the .new folders take
 #      their place;
-#   2. both containers (api, monitor) are recreated with the new images (compose project "flight-api");
+#   2. api and monitor are recreated with the new images (compose project "flight-api");
 #   3. the API's /health must report the new model version and the smoke test must pass on
 #      /classify; the monitor's /metrics must report files of the same version;
-#   4. if a check fails, the previous folders and images are put back and the script exits 1.
+#   4. if a check fails, the previous folders and images are put back and the script exits 1;
+#   5. if they pass, Prometheus and Grafana are recreated with the config just shipped (D-017).
+#      They only watch: if they do not start, the deploy warns but stays, it never rolls back.
 #
 # $ROOT/deployed.env records what is live (images and version): the next deploy rolls back to it.
 set -euo pipefail
@@ -40,9 +43,24 @@ CONTAINER=flight-api-leaderboard
 FOLDERS=(model monitoring)                        # swapped together: the monitoring files belong to the model
 
 compose() {
-  # Both containers of docker-compose.yml, with the given images.
+  # The release's two containers, api and monitor, with the given images.
   API_IMAGE="$1" MONITOR_IMAGE="$2" docker compose -p flight-api -f "$ROOT/deploy/docker-compose.yml" \
-    up -d --force-recreate
+    up -d --force-recreate api monitor
+}
+
+observability() {
+  # Prometheus and Grafana, recreated so they read the config and rules just shipped (a changed
+  # bind-mounted file alone does not restart them). Their data is in named volumes and survives.
+  API_IMAGE="$API_IMAGE" MONITOR_IMAGE="$MONITOR_IMAGE" docker compose -p flight-api \
+    -f "$ROOT/deploy/docker-compose.yml" up -d --force-recreate prometheus grafana \
+    || { echo "WARNING: Prometheus and Grafana did not start (docker compose logs prometheus grafana)"; return 0; }
+  local name url
+  for name in prometheus grafana; do
+    [[ $name == prometheus ]] && url="http://localhost:9090/-/ready" || url="http://localhost:3000/api/health"
+    for _ in $(seq 60); do curl -fsS --max-time 3 "$url" > /dev/null 2>&1 && break; sleep 1; done
+    curl -fsS --max-time 3 "$url" > /dev/null 2>&1 && echo "$name: ready" \
+      || echo "WARNING: $name is not ready (docker logs flight-$name)"
+  done
 }
 
 check() {
@@ -119,6 +137,7 @@ if compose "$API_IMAGE" "$MONITOR_IMAGE" && check "$VERSION"; then
     | grep -vxF -e "$API_IMAGE" -e "$MONITOR_IMAGE" -e "${DEPLOYED_IMAGE:-none}" -e "${DEPLOYED_MONITOR_IMAGE:-none}" \
     | xargs -r docker rmi > /dev/null 2>&1 || true
   docker image prune -f > /dev/null
+  observability
   echo "Deployed $API_IMAGE and $MONITOR_IMAGE with model v$VERSION."
   exit 0
 fi
@@ -138,7 +157,7 @@ if [[ -n "$DEPLOYED_IMAGE" && -n "$DEPLOYED_MONITOR_IMAGE" ]]; then
 else
   # Nothing this script deployed before (a new VM): stop the broken containers rather than serve them
   echo "No previous deploy to go back to: stopping the new containers."
-  API_IMAGE=none MONITOR_IMAGE=none docker compose -p flight-api -f "$ROOT/deploy/docker-compose.yml" down \
-    || echo "WARNING: could not stop the new containers"
+  API_IMAGE=none MONITOR_IMAGE=none docker compose -p flight-api -f "$ROOT/deploy/docker-compose.yml" \
+    rm -sf api monitor || echo "WARNING: could not stop the new containers"
 fi
 exit 1

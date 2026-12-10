@@ -1,0 +1,170 @@
+# Alert rules of D-017, as code: reviewed in PRs, loaded by Prometheus at startup, tested by
+# alert_rules.test.yml (promtool, in CI). Thresholds: notebooks/04_alert_thresholds.ipynb and D-015.
+#
+# Two levels: warning = look into it, critical = act. Each alert says what to do in `action`.
+# Drift alone never triggers retraining: it says the data changed, not that the model got worse
+# (D-017). Only a performance alert, confirmed by the labels, is a reason to retrain.
+#
+# Service alerts look at the last hour and fire on any occurrence. The leaderboard sends one request
+# of 1,000 flights every 30 minutes, so a 5-minute rate is empty most of the time, and one failed
+# request is a whole batch lost, not a spike to ignore.
+
+groups:
+  - name: service
+    rules:
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The API does not answer Prometheus"
+          action: "docker ps and docker logs flight-api-leaderboard on VM3; redeploy (Deploy workflow) if needed."
+
+      - alert: ApiServerErrors
+        expr: sum by (endpoint) (increase(flight_api_requests_total{status=~"5.."}[1h])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.endpoint }} answered with a 5xx in the last hour"
+          action: "docker logs flight-api-leaderboard: a 500 is a bug or a broken model, a 503 on /labels a log that cannot be written."
+
+      - alert: ApiFallbackAnswers
+        expr: sum(increase(flight_api_flights_total{mode="live", source="fallback"}[1h])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Live flights were answered by the fallback heuristic, not the model"
+          action: "Check /health (model_loaded) and the API logs: the model failed on these flights (D-017: expected 0)."
+
+      - alert: PredictionLogFailures
+        expr: increase(flight_api_log_write_failures_total[1h]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "The API lost prediction-log lines"
+          action: "Check the disk and /opt/flight-delay-mlops/logs on VM3: the monitoring cannot see these flights (D-013)."
+
+      - alert: ApiRejectedRequests
+        expr: sum(increase(flight_api_requests_total{endpoint="/classify", status="422"}[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "/classify rejected requests (422) in the last hour"
+          action: "Read the rejected log on VM3 (rejected-*.jsonl): what was sent that the schema refuses?"
+
+      - alert: ApiHighLatency
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le) (rate(flight_api_request_duration_seconds_bucket{endpoint="/classify"}[1h]))) > 2.5
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 latency of /classify is {{ $value | humanizeDuration }} (limit 2.5 s)"
+          action: "A request of 1,000 flights takes about 0.14 s on a laptop: check VM3's CPU, memory and disk."
+
+      - alert: NoLiveTraffic
+        expr: (sum(increase(flight_api_flights_total{mode="live"}[2h])) or vector(0)) == 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "No live flight classified for 3 hours"
+          action: "The leaderboard sends 1,000 flights every 30 min: is the API reachable on port 8080, is the leaderboard paused?"
+
+  - name: monitoring-job
+    rules:
+      - alert: MonitorDown
+        expr: up{job="monitor"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The monitoring job does not answer Prometheus"
+          action: "docker logs flight-monitor on VM3. The API still serves, but drift and performance are not checked."
+
+      - alert: MonitorRoundFailing
+        expr: increase(flight_monitor_run_failures_total[1h]) > 0 or time() - flight_monitor_last_run_timestamp_seconds > 2700
+        labels: {severity: warning}
+        annotations:
+          summary: "A monitoring round failed, or none finished in the last 45 minutes"
+          action: "docker logs flight-monitor: a missing or unreadable monitoring file, or logs it cannot parse."
+
+      - alert: ModelVersionMismatch
+        expr: flight_monitor_version_mismatch == 1
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "The API serves another model version than the monitoring files"
+          action: "Nothing is checked until the files match: redeploy (Deploy workflow), which ships the model and its files together (D-022)."
+
+  - name: drift
+    rules:
+      - alert: FeatureDrift
+        expr: flight_monitor_feature_psi >= 0.1 < 0.25
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "PSI of {{ $labels.feature }} is {{ $value | printf \"%.3f\" }} (warning from 0.1)"
+          action: "Compare the feature's distribution with training on the dashboard. Investigate; do not retrain on drift alone."
+
+      - alert: FeatureDrift
+        expr: flight_monitor_feature_psi >= 0.25
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "PSI of {{ $labels.feature }} is {{ $value | printf \"%.3f\" }} (critical from 0.25)"
+          action: "The production flights no longer look like training for this feature: check whether performance follows."
+
+      - alert: PredictionDrift
+        expr: flight_monitor_prediction_psi >= 0.1 < 0.25
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "PSI of the predicted classes is {{ $value | printf \"%.3f\" }} (warning from 0.1)"
+          action: "The model predicts another mix of classes than on its test period: look at the predicted shares on the dashboard."
+
+      - alert: PredictionDrift
+        expr: flight_monitor_prediction_psi >= 0.25
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "PSI of the predicted classes is {{ $value | printf \"%.3f\" }} (critical from 0.25)"
+          action: "The model's answers changed a lot: check the input features and the performance window."
+
+      - alert: UnseenValues
+        expr: flight_monitor_unseen_share >= 0.001 < 0.01
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of {{ $labels.feature }} values were never seen in training"
+          action: "A new carrier or airport: the model treats it as unknown. Note it for the next training data."
+
+      - alert: UnseenValues
+        expr: flight_monitor_unseen_share >= 0.01
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of {{ $labels.feature }} values were never seen in training"
+          action: "Too many unknown values for the model to be trusted on them: retrain with recent data."
+
+  - name: performance
+    rules:
+      - alert: PerformanceBelowBaseline
+        expr: >
+          flight_monitor_performance{metric="macro_f1"} < flight_monitor_baseline{metric="macro_f1"} - 0.03
+          and flight_monitor_performance{metric="macro_f1"} >= flight_monitor_baseline{metric="macro_f1"} - 0.05
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "macro-F1 of the last 7 labelled dates is {{ $value | printf \"%.3f\" }}, more than 0.03 below the test baseline"
+          action: "Healthy windows of the champion never dropped more than 0.02 (notebook 04): compare per-class recall and subgroups."
+
+      - alert: PerformanceBelowBaseline
+        expr: flight_monitor_performance{metric="macro_f1"} < flight_monitor_baseline{metric="macro_f1"} - 0.05
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "macro-F1 of the last 7 labelled dates is {{ $value | printf \"%.3f\" }}, more than 0.05 below the test baseline"
+          action: "Performance dropped, confirmed by the labels: retrain on recent data, test it (Holdout) and promote it if better."
+
+      - alert: SubgroupBelowBaseline
+        expr: flight_monitor_group_macro_f1 < flight_monitor_group_baseline_macro_f1 - 0.08
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "macro-F1 of {{ $labels.group }}={{ $labels.value }} is {{ $value | printf \"%.3f\" }}, more than 0.08 below its own test score"
+          action: "Healthy subgroups never dropped more than 0.07 (notebook 04): look at this carrier or airport. Not a reason to retrain alone."

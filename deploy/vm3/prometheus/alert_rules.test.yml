@@ -1,0 +1,193 @@
+# Unit tests of alert_rules.yml: given these series, this alert fires (or not) at that time.
+# Run in CI, and by hand from the repository root:
+#
+#   docker run --rm -v "$PWD/deploy/vm3/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /etc/prometheus/alert_rules.test.yml
+#
+# Series notation: 'a+bxN' is a, then N more samples each b higher, one per interval (1m here).
+
+rule_files:
+  - alert_rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A healthy service: a live request of 1,000 flights every 30 min, all answered by the model
+  - interval: 1m
+    input_series:
+      - series: 'up{job="api"}'
+        values: '1x240'
+      - series: 'flight_api_flights_total{job="api", mode="live", source="model"}'
+        values: '0 0+0x28 1000+0x29 2000+0x29 3000+0x29 4000+0x29 5000+0x29 6000+0x29 7000+0x29 8000'
+      - series: 'flight_api_requests_total{job="api", endpoint="/classify", status="200"}'
+        values: '0 0+0x28 1+0x29 2+0x29 3+0x29 4+0x29 5+0x29 6+0x29 7+0x29 8'
+      - series: 'flight_api_log_write_failures_total{job="api"}'
+        values: '0x240'
+    alert_rule_test:
+      - {eval_time: 4h, alertname: ApiDown}
+      - {eval_time: 4h, alertname: ApiServerErrors}
+      - {eval_time: 4h, alertname: ApiFallbackAnswers}
+      - {eval_time: 4h, alertname: PredictionLogFailures}
+      - {eval_time: 4h, alertname: NoLiveTraffic}
+
+  # One request answered by the fallback: critical at once, gone an hour later
+  - interval: 1m
+    input_series:
+      - series: 'flight_api_flights_total{job="api", mode="live", source="fallback"}'
+        values: '0x30 1000x90'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ApiFallbackAnswers
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Live flights were answered by the fallback heuristic, not the model"
+              action: "Check /health (model_loaded) and the API logs: the model failed on these flights (D-017: expected 0)."
+      - {eval_time: 100m, alertname: ApiFallbackAnswers}
+
+  # A 500 and a 422 on /classify
+  - interval: 1m
+    input_series:
+      - series: 'flight_api_requests_total{job="api", endpoint="/classify", status="500"}'
+        values: '0x10 1x50'
+      - series: 'flight_api_requests_total{job="api", endpoint="/classify", status="422"}'
+        values: '0x10 1x50'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ApiServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, endpoint: /classify}
+            exp_annotations:
+              summary: "/classify answered with a 5xx in the last hour"
+              action: "docker logs flight-api-leaderboard: a 500 is a bug or a broken model, a 503 on /labels a log that cannot be written."
+      - eval_time: 20m
+        alertname: ApiRejectedRequests
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "/classify rejected requests (422) in the last hour"
+              action: "Read the rejected log on VM3 (rejected-*.jsonl): what was sent that the schema refuses?"
+
+  # The leaderboard stops sending: warning after 2 h without a flight plus 1 h of `for`
+  - interval: 1m
+    input_series:
+      - series: 'flight_api_flights_total{job="api", mode="live", source="model"}'
+        values: '0 1000 2000+0x400'
+    alert_rule_test:
+      - {eval_time: 2h, alertname: NoLiveTraffic}
+      - eval_time: 3h30m
+        alertname: NoLiveTraffic
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "No live flight classified for 3 hours"
+              action: "The leaderboard sends 1,000 flights every 30 min: is the API reachable on port 8080, is the leaderboard paused?"
+
+  # Slow requests: every /classify takes between 2.5 s and 5 s
+  - interval: 1m
+    input_series:
+      - series: 'flight_api_request_duration_seconds_bucket{job="api", endpoint="/classify", le="2.5"}'
+        values: '0x120'
+      - series: 'flight_api_request_duration_seconds_bucket{job="api", endpoint="/classify", le="5.0"}'
+        values: '0+1x120'
+      - series: 'flight_api_request_duration_seconds_bucket{job="api", endpoint="/classify", le="+Inf"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ApiHighLatency}
+      - eval_time: 90m
+        alertname: ApiHighLatency
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "p95 latency of /classify is 4.875s (limit 2.5 s)"
+              action: "A request of 1,000 flights takes about 0.14 s on a laptop: check VM3's CPU, memory and disk."
+
+  # Drift: carrier PSI in the warning band, ORIGIN critical, DEST fine; predicted classes critical
+  - interval: 1m
+    input_series:
+      - series: 'flight_monitor_feature_psi{job="monitor", feature="OP_UNIQUE_CARRIER"}'
+        values: '0.15x30'
+      - series: 'flight_monitor_feature_psi{job="monitor", feature="ORIGIN"}'
+        values: '0.30x30'
+      - series: 'flight_monitor_feature_psi{job="monitor", feature="DEST"}'
+        values: '0.05x30'
+      - series: 'flight_monitor_prediction_psi{job="monitor"}'
+        values: '0.40x30'
+      - series: 'flight_monitor_unseen_share{job="monitor", feature="ORIGIN"}'
+        values: '0.002x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FeatureDrift
+        exp_alerts:
+          - exp_labels: {severity: warning, job: monitor, feature: OP_UNIQUE_CARRIER}
+            exp_annotations:
+              summary: "PSI of OP_UNIQUE_CARRIER is 0.150 (warning from 0.1)"
+              action: "Compare the feature's distribution with training on the dashboard. Investigate; do not retrain on drift alone."
+          - exp_labels: {severity: critical, job: monitor, feature: ORIGIN}
+            exp_annotations:
+              summary: "PSI of ORIGIN is 0.300 (critical from 0.25)"
+              action: "The production flights no longer look like training for this feature: check whether performance follows."
+      - eval_time: 20m
+        alertname: PredictionDrift
+        exp_alerts:
+          - exp_labels: {severity: critical, job: monitor}
+            exp_annotations:
+              summary: "PSI of the predicted classes is 0.400 (critical from 0.25)"
+              action: "The model's answers changed a lot: check the input features and the performance window."
+      - eval_time: 20m
+        alertname: UnseenValues
+        exp_alerts:
+          - exp_labels: {severity: warning, job: monitor, feature: ORIGIN}
+            exp_annotations:
+              summary: "0.2% of ORIGIN values were never seen in training"
+              action: "A new carrier or airport: the model treats it as unknown. Note it for the next training data."
+
+  # Performance against the test baseline (0.316): -0.02 is noise, -0.04 warning, -0.06 critical
+  - interval: 1m
+    input_series:
+      - series: 'flight_monitor_baseline{job="monitor", metric="macro_f1"}'
+        values: '0.316x90'
+      - series: 'flight_monitor_performance{job="monitor", metric="macro_f1"}'
+        values: '0.296x30 0.276x30 0.256x30'
+      - series: 'flight_monitor_group_baseline_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
+        values: '0.33x30'
+      - series: 'flight_monitor_group_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
+        values: '0.24x30'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: PerformanceBelowBaseline}
+      - eval_time: 55m
+        alertname: PerformanceBelowBaseline
+        exp_alerts:
+          - exp_labels: {severity: warning, job: monitor, metric: macro_f1}
+            exp_annotations:
+              summary: "macro-F1 of the last 7 labelled dates is 0.276, more than 0.03 below the test baseline"
+              action: "Healthy windows of the champion never dropped more than 0.02 (notebook 04): compare per-class recall and subgroups."
+      - eval_time: 85m
+        alertname: PerformanceBelowBaseline
+        exp_alerts:
+          - exp_labels: {severity: critical, job: monitor, metric: macro_f1}
+            exp_annotations:
+              summary: "macro-F1 of the last 7 labelled dates is 0.256, more than 0.05 below the test baseline"
+              action: "Performance dropped, confirmed by the labels: retrain on recent data, test it (Holdout) and promote it if better."
+      - eval_time: 20m
+        alertname: SubgroupBelowBaseline
+        exp_alerts:
+          - exp_labels: {severity: warning, job: monitor, group: ORIGIN, value: DEN}
+            exp_annotations:
+              summary: "macro-F1 of ORIGIN=DEN is 0.240, more than 0.08 below its own test score"
+              action: "Healthy subgroups never dropped more than 0.07 (notebook 04): look at this carrier or airport. Not a reason to retrain alone."
+
+  # The API serves a new model but the job still has the old one's files
+  - interval: 1m
+    input_series:
+      - series: 'flight_monitor_version_mismatch{job="monitor"}'
+        values: '0x10 1x30'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ModelVersionMismatch}
+      - eval_time: 30m
+        alertname: ModelVersionMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, job: monitor}
+            exp_annotations:
+              summary: "The API serves another model version than the monitoring files"
+              action: "Nothing is checked until the files match: redeploy (Deploy workflow), which ships the model and its files together (D-022)."
