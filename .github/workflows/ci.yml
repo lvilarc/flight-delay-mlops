@@ -112,10 +112,10 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
 
       # Prometheus on VM3 (D-017): a broken config or rule file would stop it at the next deploy.
-      # Same image as deploy/vm3/docker-compose.yml.
+      # Same image as deploy/app/docker-compose.yml.
       - name: Check Prometheus config and test the alert rules
         run: |
-          promtool="docker run --rm -v $PWD/deploy/vm3/prometheus:/etc/prometheus:ro --entrypoint promtool prom/prometheus:v3.5.0"
+          promtool="docker run --rm -v $PWD/deploy/app/prometheus:/etc/prometheus:ro --entrypoint promtool prom/prometheus:v3.5.0"
           $promtool check config /etc/prometheus/prometheus.yml
           $promtool test rules /etc/prometheus/alert_rules.test.yml
 

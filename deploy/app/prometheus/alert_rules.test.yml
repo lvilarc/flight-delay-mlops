@@ -1,7 +1,7 @@
 # Unit tests of alert_rules.yml: given these series, this alert fires (or not) at that time.
 # Run in CI, and by hand from the repository root:
 #
-#   docker run --rm -v "$PWD/deploy/vm3/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#   docker run --rm -v "$PWD/deploy/app/prometheus:/etc/prometheus:ro" --entrypoint promtool \
 #     prom/prometheus:v3.5.0 test rules /etc/prometheus/alert_rules.test.yml
 #
 # Series notation: 'a+bxN' is a, then N more samples each b higher, one per interval (1m here).
@@ -102,6 +102,44 @@ tests:
               summary: "p95 latency of /classify is 4.875s (limit 2.5 s)"
               action: "A request of 1,000 flights takes about 0.14 s on a laptop: check VM3's CPU, memory and disk."
 
+  # The VM: disk 90% full and memory 95% used, then node-exporter stops answering
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node", mountpoint="/", fstype="ext4"}'
+        values: '10x60'
+      - series: 'node_filesystem_size_bytes{job="node", mountpoint="/", fstype="ext4"}'
+        values: '100x60'
+      - series: 'node_memory_MemAvailable_bytes{job="node"}'
+        values: '5x60'
+      - series: 'node_memory_MemTotal_bytes{job="node"}'
+        values: '100x60'
+      - series: 'up{job="node"}'
+        values: '1x30 0x30'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: DiskAlmostFull}
+      - eval_time: 20m
+        alertname: DiskAlmostFull
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The VM's disk is 90% full (limit 85%)"
+              action: "docker system df and du -sh /opt/flight-delay-mlops/*: a full disk makes the API lose prediction logs (D-013)."
+      - eval_time: 20m
+        alertname: MemoryAlmostFull
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The VM uses 95% of its memory (limit 90%)"
+              action: "docker stats: the system may kill the API when memory runs out. The monitoring job can read fewer days (MONITOR_LOG_DAYS)."
+      - {eval_time: 20m, alertname: SystemMetricsDown}
+      - eval_time: 50m
+        alertname: SystemMetricsDown
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node}
+            exp_annotations:
+              summary: "No CPU, memory or disk metrics of the VM"
+              action: "docker logs flight-node-exporter: until it is back, a full disk raises no alert."
+
   # Drift: carrier PSI in the warning band, ORIGIN critical, DEST fine; predicted classes critical
   - interval: 1m
     input_series:
@@ -149,6 +187,8 @@ tests:
         values: '0.316x90'
       - series: 'flight_monitor_performance{job="monitor", metric="macro_f1"}'
         values: '0.296x30 0.276x30 0.256x30'
+      - series: 'flight_monitor_window_dates{job="monitor", window="performance"}'
+        values: '7x90'
       - series: 'flight_monitor_group_baseline_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
         values: '0.33x30'
       - series: 'flight_monitor_group_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
@@ -177,14 +217,31 @@ tests:
               summary: "macro-F1 of ORIGIN=DEN is 0.240, more than 0.08 below its own test score"
               action: "Healthy subgroups never dropped more than 0.07 (notebook 04): look at this carrier or airport. Not a reason to retrain alone."
 
+  # The same drops on a window of 3 dates (a new model's first days): too few to alert on
+  - interval: 1m
+    input_series:
+      - series: 'flight_monitor_baseline{job="monitor", metric="macro_f1"}'
+        values: '0.316x60'
+      - series: 'flight_monitor_performance{job="monitor", metric="macro_f1"}'
+        values: '0.256x60'
+      - series: 'flight_monitor_group_baseline_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
+        values: '0.33x60'
+      - series: 'flight_monitor_group_macro_f1{job="monitor", group="ORIGIN", value="DEN"}'
+        values: '0.20x60'
+      - series: 'flight_monitor_window_dates{job="monitor", window="performance"}'
+        values: '3x60'
+    alert_rule_test:
+      - {eval_time: 50m, alertname: PerformanceBelowBaseline}
+      - {eval_time: 50m, alertname: SubgroupBelowBaseline}
+
   # The API serves a new model but the job still has the old one's files
   - interval: 1m
     input_series:
       - series: 'flight_monitor_version_mismatch{job="monitor"}'
-        values: '0x10 1x30'
+        values: '0x10 1x90'
     alert_rule_test:
-      - {eval_time: 20m, alertname: ModelVersionMismatch}
-      - eval_time: 30m
+      - {eval_time: 50m, alertname: ModelVersionMismatch}
+      - eval_time: 80m
         alertname: ModelVersionMismatch
         exp_alerts:
           - exp_labels: {severity: critical, job: monitor}

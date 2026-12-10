@@ -4,10 +4,9 @@ The API writes one JSON line per flight served (predictions-<mode>-YYYY-MM-DD-<p
 per outcome delivered later (labels-<mode>-...). Only `live` traffic is read: sandbox requests are
 tests and would mix into the production numbers.
 
-The day in a file name is when the API answered, not the flight date. The 7-date drift window
-covers about 3 days of production (one flight date every ~9.5 hours, notebooks/03_live_logs.ipynb)
-and labels come up to 10 hours later, so the job only reads the files of the last few days instead
-of every file since the start.
+The day in a file name is when the API answered, not the flight date. One flight date takes about
+9.5 hours of production (notebooks/03_live_logs.ipynb), so the job reads the files of the last 14
+days: about 35 flight dates for the daily trend, without growing forever.
 """
 
 import json

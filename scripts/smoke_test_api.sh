@@ -2,7 +2,7 @@
 # Smoke test for a running inference API: /health answers and /classify returns one valid category.
 #
 # Usage: scripts/smoke_test_api.sh http://localhost:8000 [timeout_seconds]
-# Used by CI on the freshly built image, and by deploy/vm3/deploy.sh after each deploy on VM3.
+# Used by CI on the freshly built image, and by deploy/app/deploy.sh after each deploy on VM3.
 set -euo pipefail
 
 BASE_URL="${1:?usage: $0 <base_url> [timeout_seconds]}"

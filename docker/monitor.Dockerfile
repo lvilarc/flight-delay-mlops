@@ -1,6 +1,6 @@
 # The monitoring job (src/monitoring/job.py): reads the API's prediction logs and the served
 # model's monitoring files, and serves the drift and performance numbers on /metrics (port 9105)
-# for Prometheus. Runs on VM3 next to the API (deploy/vm3/docker-compose.yml).
+# for Prometheus. Runs on VM3 next to the API (deploy/app/docker-compose.yml).
 #
 # Build from the repository root:
 #   docker build -f docker/monitor.Dockerfile -t flight-monitor:v1 .

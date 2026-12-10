@@ -4,23 +4,24 @@ Each round:
 1. reads the served model's two files (bundle.py) from MONITORING_DIR, again every round, so
    files replaced for a new champion are picked up without a restart;
 2. reads the live logs of the last few days from PREDICTION_LOG_DIR and joins the labels (logs.py);
-3. keeps the flights answered by that model version, cuts the drift and performance windows
-   (windows.py) and computes the checks (checks.py);
+3. cuts the windows (windows.py) and computes the checks (checks.py): input drift on every flight,
+   whichever model answered it, prediction drift and performance on the served version's flights,
+   and the scores per flight date for every version in the logs;
 4. sets the Prometheus gauges, served on /metrics (port 9105) for Prometheus to scrape (D-017).
 
-If the logs come from a model version other than the files' version, the round stops and
-flight_monitor_version_mismatch is 1: comparing a new model with an old model's files would give
-wrong numbers, so it raises an alarm instead.
+If the logs come from a model version other than the files' version, nothing is compared with the
+files and flight_monitor_version_mismatch is 1: a new model against an old model's files would give
+wrong numbers. The scores per flight date need no file, so they are still published.
 
-A window that does not exist yet (fewer than 7 dates, or labels still on their way) leaves its
-gauges empty (NaN) rather than reporting a number from fewer dates.
+Drift is empty (NaN) until 7 dates exist. Performance starts with the first labeled date, and
+flight_monitor_window_dates says how many dates it holds.
 
-Usage (on VM3, in its own container next to the API; see deploy/vm3/docker-compose.yml):
+Usage (on VM3, in its own container next to the API; see deploy/app/docker-compose.yml):
 
     python -m src.monitoring.job
 
 Settings from the environment: PREDICTION_LOG_DIR (default logs), MONITORING_DIR (default
-data/monitoring/champion), MONITOR_PORT (9105), MONITOR_INTERVAL_SECONDS (900), MONITOR_LOG_DAYS (4).
+data/monitoring/champion), MONITOR_PORT (9105), MONITOR_INTERVAL_SECONDS (900), MONITOR_LOG_DAYS (14).
 """
 
 import json
@@ -50,16 +51,19 @@ DEFAULT_LOG_DIR = "logs"
 DEFAULT_FILES_DIR = "data/monitoring/champion"
 DEFAULT_PORT = 9105
 DEFAULT_INTERVAL = 900          # seconds: the leaderboard sends a request every 30 minutes
-DEFAULT_LOG_DAYS = 4            # 7 flight dates ~ 3 days of production, plus up to 10 h for the labels
+DEFAULT_LOG_DAYS = 14           # ~35 flight dates for the daily trend; the 7-date windows need ~4 days
 
 # The file names of tracking.TEST_REPORT and tracking.DRIFT_REFERENCE, repeated here so the job does
 # not import tracking.py, which needs mlflow (tests/test_monitoring_job.py checks they match)
 TEST_REPORT = "test_evaluation.json"
 DRIFT_REFERENCE = "drift_reference.json"
 
-# Metrics compared with the test baseline (D-014); the rest of evaluate.py's are on the dashboard via MLflow
-PERFORMANCE_METRICS = ["macro_f1", "accuracy", "recall_on_time", "recall_moderate_delay", "recall_severe_delay",
-                       "precision_moderate_delay", "precision_severe_delay"]
+# Metrics compared with the test baseline (D-014): all of evaluate.classification_metrics
+PERFORMANCE_METRICS = ["macro_f1", "accuracy",
+                       "f1_on_time", "f1_moderate_delay", "f1_severe_delay",
+                       "recall_on_time", "recall_moderate_delay", "recall_severe_delay",
+                       "precision_on_time", "precision_moderate_delay", "precision_severe_delay"]
+DAILY_METRICS = ["macro_f1", "accuracy", "recall_moderate_delay", "recall_severe_delay", "on_time_share"]
 
 
 def load_files(folder: str | Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -74,28 +78,31 @@ def check_round(flights: pd.DataFrame, version: str, evaluation: Mapping[str, An
                 reference: Mapping[str, Any]) -> dict[str, Any]:
     """Every number of one round, as plain values (no Prometheus here, so it can be tested alone).
 
-    `flights` are the joined live logs, in the order they were served. Only the flights answered by
-    `version` are checked; if the last flight served comes from another version (a new champion, or
-    no model at all), the files are out of date and nothing is computed.
+    `flights` are the joined live logs, in the order they were served. If the last flight served comes
+    from a version other than `version` (a new champion, or no model at all), the files are out of
+    date and only the scores per flight date are computed.
     """
-    result: dict[str, Any] = {"model_version": version, "flights_read": len(flights)}
+    result: dict[str, Any] = {"model_version": version, "flights_read": len(flights),
+                              "flights_labelled": int(flights["label"].notna().sum()),
+                              "daily": checks.daily_performance(flights)}
     result["version_mismatch"] = bool(len(flights)) and str(flights["model_version"].iloc[-1]) != version
     if result["version_mismatch"]:
         return result
 
-    flights = flights[flights["model_version"].astype(str) == version]
-    drift_flights = windows.drift_window(flights)
-    perf_flights = windows.performance_window(flights)
-    result["windows"] = {
-        "drift": {"flights": len(drift_flights), "last_date": _last_date(drift_flights)},
-        "performance": {"flights": len(checks.scored(perf_flights)), "last_date": _last_date(perf_flights)},
-    }
+    served = flights[flights["model_version"].astype(str) == version]
+    drift_flights = windows.drift_window(flights)               # inputs: the same whichever model answers
+    answers = windows.drift_window(served)
+    perf_flights = checks.scored(windows.performance_window(served))
+    result["windows"] = {name: {"flights": len(window), "dates": window["FL_DATE"].nunique(),
+                                "last_date": _last_date(window)}
+                         for name, window in (("drift", drift_flights), ("performance", perf_flights))}
     if len(drift_flights):
         result["feature_psi"] = checks.feature_psi(drift_flights, reference)
-        result["prediction_psi"] = checks.prediction_psi(drift_flights, evaluation)
         result["unseen_share"] = checks.unseen_share(drift_flights, reference)
         result["null_share"] = checks.null_share(drift_flights, list(drift.BINNING))
         result["fallback_share"] = checks.fallback_share(drift_flights)
+    if len(answers):
+        result["prediction_psi"] = checks.prediction_psi(answers, evaluation)
     if len(perf_flights):
         result["performance"] = checks.performance(perf_flights)
         result["groups"] = checks.group_performance(perf_flights, evaluation)
@@ -123,7 +130,9 @@ class Metrics:
         self.version_mismatch = gauge("version_mismatch", "1 if the logs come from another model version than the files")
         self.files_version = gauge("files_model_version", "Model version of the monitoring files")
         self.flights_read = gauge("flights_read", "Live flights read from the logs this round")
+        self.flights_labelled = gauge("flights_labelled", "Of the flights read, those whose label has arrived")
         self.window_flights = gauge("window_flights", "Flights in a window (performance: scored flights)", ("window",))
+        self.window_dates = gauge("window_dates", "Flight dates in a window (full: 7)", ("window",))
         self.window_last_date = gauge("window_last_date_timestamp_seconds", "Last flight date of a window", ("window",))
         self.feature_psi = gauge("feature_psi", "PSI of a drift feature, drift window vs training (D-015)", ("feature",))
         self.prediction_psi = gauge("prediction_psi", "PSI of the predicted classes vs the test period (D-015)")
@@ -132,12 +141,15 @@ class Metrics:
         self.fallback_share = gauge("fallback_share", "Share of flights answered by the fallback heuristic")
         self.performance = gauge("performance", "Model metric on the performance window (D-014)", ("metric",))
         self.baseline = gauge("baseline", "The same metric on the test period", ("metric",))
+        self.daily = gauge("daily_performance", "Model metric on one labeled flight date",
+                           ("flight_date", "model_version", "metric"))
+        self.daily_flights = gauge("daily_flights", "Scored flights of that flight date", ("flight_date", "model_version"))
         self.group_macro_f1 = gauge("group_macro_f1", "macro_f1 of a subgroup with N >= 200 (D-016)", ("group", "value"))
         self.group_baseline = gauge("group_baseline_macro_f1", "That subgroup's macro_f1 on the test period", ("group", "value"))
         self.group_flights = gauge("group_flights", "Scored flights of that subgroup in the window", ("group", "value"))
-        self._labelled = [self.window_flights, self.window_last_date, self.feature_psi, self.unseen_share,
-                          self.null_share, self.performance, self.baseline, self.group_macro_f1,
-                          self.group_baseline, self.group_flights]
+        self._labelled = [self.window_flights, self.window_dates, self.window_last_date, self.feature_psi,
+                          self.unseen_share, self.null_share, self.performance, self.baseline, self.daily,
+                          self.daily_flights, self.group_macro_f1, self.group_baseline, self.group_flights]
 
     def publish(self, result: Mapping[str, Any], evaluation: Mapping[str, Any]) -> None:
         """Set every gauge from one round's result; whatever the round could not compute is empty."""
@@ -146,9 +158,17 @@ class Metrics:
         self.version_mismatch.set(int(result["version_mismatch"]))
         self.files_version.set(_number(result["model_version"]))
         self.flights_read.set(result["flights_read"])
+        self.flights_labelled.set(result["flights_labelled"])
+        for metric in PERFORMANCE_METRICS:                      # known from the files: shown from the first round
+            self.baseline.labels(metric).set(evaluation["metrics"][metric])
+        for day in result["daily"]:
+            self.daily_flights.labels(day["date"], day["model_version"]).set(day["flights"])
+            for metric in DAILY_METRICS:
+                self.daily.labels(day["date"], day["model_version"], metric).set(day[metric])
 
         for name, window in result.get("windows", {}).items():
             self.window_flights.labels(name).set(window["flights"])
+            self.window_dates.labels(name).set(window["dates"])
             if window["last_date"] is not None:
                 self.window_last_date.labels(name).set(_timestamp(window["last_date"]))
         for metric, values in (("feature_psi", self.feature_psi), ("unseen_share", self.unseen_share),
@@ -162,7 +182,6 @@ class Metrics:
             for metric in PERFORMANCE_METRICS:
                 if metric in result["performance"]:
                     self.performance.labels(metric).set(result["performance"][metric])
-                    self.baseline.labels(metric).set(evaluation["metrics"][metric])
         for group, values in result.get("groups", {}).items():
             for value, scores in values.items():
                 self.group_macro_f1.labels(group, value).set(scores["macro_f1"])

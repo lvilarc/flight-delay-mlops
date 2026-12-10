@@ -1,13 +1,13 @@
-# The API, its monitoring job, Prometheus and Grafana, on VM3 (production, the leaderboard's) and
+# The API, its monitoring job, Prometheus, node-exporter and Grafana, on VM3 (production, the leaderboard's) and
 # VM2 (staging), the same file on both (D-017, D-020, D-022, D-023). Deployed by
-# .github/workflows/deploy.yml, which runs deploy/vm3/deploy.sh on the target VM with the images of
+# .github/workflows/deploy.yml, which runs deploy/app/deploy.sh on the target VM with the images of
 # the latest main commit:
 #
 #   API_IMAGE=<image> MONITOR_IMAGE=<image> \
 #     docker compose -p flight-api -f /opt/flight-delay-mlops/deploy/docker-compose.yml up -d
 #
 # Neither VM can reach VM1, so our images are loaded into their Docker by the workflow (never
-# pulled); Prometheus and Grafana are public images, pulled from Docker Hub at the first deploy.
+# pulled); the other three are public images, pulled from Docker Hub at the first deploy.
 # The model and its monitoring files are folders exported from MLflow (@champion on VM3,
 # @challenger on VM2), mounted read-only. On VM3, port 8080 is the one registered with the leaderboard.
 services:
@@ -45,7 +45,7 @@ services:
       - /opt/flight-delay-mlops/logs:/app/logs:ro
       - /opt/flight-delay-mlops/monitoring:/app/monitoring:ro
 
-  # Prometheus (D-017): scrapes api:8000 and monitor:9105 every 30 s, keeps 30 days in a named
+  # Prometheus (D-017): scrapes api:8000, monitor:9105 and node-exporter:9100 every 30 s, keeps 30 days in a named
   # volume (it survives the recreation at each deploy) and evaluates the alert rules. Its config
   # and rules are in ./prometheus, shipped with this file. Localhost only: reach it over SSH,
   #   ssh -N -L 9090:localhost:9090 admin@<vm>
@@ -62,6 +62,18 @@ services:
     volumes:
       - ./prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
+
+  # The VM's own CPU, memory and disk, for Prometheus. It reads the host's files through a read-only
+  # mount and the host's process list (pid), and publishes no port: only Prometheus reaches it.
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    container_name: flight-node-exporter
+    restart: unless-stopped
+    command:
+      - --path.rootfs=/host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
 
   # Grafana: the dashboard of ./grafana/dashboards, with Prometheus as its data source, both loaded
   # from files at startup. Anonymous visitors are read-only viewers; the port is on the VM's localhost,

@@ -15,7 +15,7 @@
 #   3. the API's /health must report the new model version and the smoke test must pass on
 #      /classify; the monitor's /metrics must report files of the same version;
 #   4. if a check fails, the previous folders and images are put back and the script exits 1;
-#   5. if they pass, Prometheus and Grafana are recreated with the config just shipped (D-017).
+#   5. if they pass, Prometheus, node-exporter and Grafana are recreated with the config just shipped (D-017).
 #      They only watch: if they do not start, the deploy warns but stays, it never rolls back.
 #
 # $ROOT/deployed.env records what is live (images and version): the next deploy rolls back to it.
@@ -51,6 +51,10 @@ compose() {
 observability() {
   # Prometheus and Grafana, recreated so they read the config and rules just shipped (a changed
   # bind-mounted file alone does not restart them). Their data is in named volumes and survives.
+  # node-exporter is started apart, so a problem with it does not stop the other two.
+  API_IMAGE="$API_IMAGE" MONITOR_IMAGE="$MONITOR_IMAGE" docker compose -p flight-api \
+    -f "$ROOT/deploy/docker-compose.yml" up -d --force-recreate node-exporter \
+    || echo "WARNING: node-exporter did not start: no CPU, memory or disk metrics of this VM"
   API_IMAGE="$API_IMAGE" MONITOR_IMAGE="$MONITOR_IMAGE" docker compose -p flight-api \
     -f "$ROOT/deploy/docker-compose.yml" up -d --force-recreate prometheus grafana \
     || { echo "WARNING: Prometheus and Grafana did not start (docker compose logs prometheus grafana)"; return 0; }
