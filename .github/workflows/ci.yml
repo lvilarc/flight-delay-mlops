@@ -100,7 +100,6 @@ jobs:
           docker build -f docker/train.Dockerfile -t "$TRAIN_IMAGE" \
             --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
             --build-arg GIT_BRANCH="$GIT_BRANCH" \
-            --build-arg GIT_DIRTY="$(test -z "$(git status --porcelain)" && echo false || echo true)" \
             .
 
       - name: Build monitoring image

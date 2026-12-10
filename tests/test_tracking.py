@@ -73,7 +73,7 @@ def test_full_run_follows_d006(store, model_and_data):
     assert logged.data.params["decision_rule"] == "min_cost"
     assert logged.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"
     assert set(tracking.REQUIRED_METRICS) <= set(logged.data.metrics)
-    for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
+    for tag in ("git_commit", "git_branch", "author", "data_version"):
         assert tag in logged.data.tags
     assert logged.data.tags["data_version"].startswith("1files-")
 
@@ -96,7 +96,7 @@ def test_fold_run_is_nested_with_the_parent_tags(store):
     assert logged.data.tags["mlflow.parentRunId"] == parent.info.run_id
     assert logged.data.params["fold"] == "2"
     assert logged.data.params["val_end"] == "2022-11-06"
-    for tag in ("git_commit", "git_branch", "git_dirty", "author", "data_version"):
+    for tag in ("git_commit", "git_branch", "author", "data_version"):
         assert tag in logged.data.tags
 
 
@@ -148,7 +148,7 @@ def test_data_version_prefers_the_dvc_hash(tmp_path, monkeypatch):
 def no_git(monkeypatch):
     """No git and no lineage env vars, as in a training image built without the build args."""
     monkeypatch.setattr(tracking, "_git", lambda *args: None)
-    for var in ("GIT_COMMIT", "GIT_BRANCH", "GIT_DIRTY", "GITHUB_HEAD_REF", "GITHUB_REF_NAME", "GITHUB_ACTIONS"):
+    for var in ("GIT_COMMIT", "GIT_BRANCH", "GITHUB_HEAD_REF", "GITHUB_REF_NAME", "GITHUB_ACTIONS"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -157,26 +157,14 @@ def test_baked_lineage_wins_over_git(monkeypatch):
     monkeypatch.setattr(tracking, "_git", lambda *args: "from-git")
     monkeypatch.setenv("GIT_COMMIT", "abc123")
     monkeypatch.setenv("GIT_BRANCH", "main")
-    monkeypatch.setenv("GIT_DIRTY", "false")
     assert tracking._git_commit() == "abc123"
     assert tracking._git_branch() == "main"
-    assert tracking._git_dirty() == "false"
 
 
 def test_lineage_without_git_is_unknown(no_git):
-    """Without git or the baked values the tags say unknown; git_dirty never claims clean code."""
+    """Without git or the baked values the tags say unknown."""
     assert tracking._git_commit() == "unknown"
     assert tracking._git_branch() == "unknown"
-    assert tracking._git_dirty() == "unknown"
-
-
-def test_git_dirty_from_git(monkeypatch):
-    """With git, git_dirty is true when there are uncommitted changes and false when there are none."""
-    monkeypatch.delenv("GIT_DIRTY", raising=False)
-    monkeypatch.setattr(tracking, "_git", lambda *args: " M src/training/train.py")
-    assert tracking._git_dirty() == "true"
-    monkeypatch.setattr(tracking, "_git", lambda *args: "")
-    assert tracking._git_dirty() == "false"
 
 
 def test_ci_refuses_unknown_commit(store, no_git, monkeypatch):
