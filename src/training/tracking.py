@@ -101,21 +101,6 @@ def _git_branch() -> str:
             or _git("rev-parse", "--abbrev-ref", "HEAD") or "unknown")
 
 
-def _git_dirty() -> str:
-    """Whether the run uses uncommitted code: "true", "false", or "unknown" if it cannot be told.
-
-    GIT_DIRTY comes first, baked into the training image like GIT_COMMIT. Without it or git the
-    answer is "unknown", never "false": a run must not claim clean code that nobody checked.
-    """
-    baked = os.getenv("GIT_DIRTY")
-    if baked:
-        return baked
-    status = _git("status", "--porcelain")
-    if status is None:
-        return "unknown"
-    return str(bool(status)).lower()
-
-
 def _author() -> str:
     """Who started the run: the GitHub user in CI, else the git user name, else the OS user."""
     return os.getenv("GITHUB_ACTOR") or _git("config", "user.name") or getpass.getuser()
@@ -147,7 +132,6 @@ def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRu
     tags = {
         "git_commit": _git_commit(),
         "git_branch": _git_branch(),
-        "git_dirty": _git_dirty(),
         "author": _author(),
         "data_version": data_version(raw_dir),
     }

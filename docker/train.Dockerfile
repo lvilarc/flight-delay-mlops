@@ -35,15 +35,12 @@ RUN mkdir -p /app/data /app/artifacts
 # Git lineage for the MLflow tags (D-006): .git is not copied in, so the build bakes in which commit
 # the code came from. Kept last so a new commit only rebuilds this layer. Build with:
 #   --build-arg GIT_COMMIT=$(git rev-parse HEAD) --build-arg GIT_BRANCH=<branch>
-#   --build-arg GIT_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true)
 # Who triggered the run is not part of the image: pass -e GITHUB_ACTOR -e GITHUB_ACTIONS at docker run,
 # so the author tag is right and tracking.py refuses to train from CI with an unknown commit.
 ARG GIT_COMMIT=""
 ARG GIT_BRANCH=""
-ARG GIT_DIRTY=""
 ENV GIT_COMMIT=$GIT_COMMIT \
-    GIT_BRANCH=$GIT_BRANCH \
-    GIT_DIRTY=$GIT_DIRTY
+    GIT_BRANCH=$GIT_BRANCH
 
 # Default entrypoint runs the training script; CLI overrides can be passed directly as CMD arguments
 ENTRYPOINT ["python", "-m", "src.training.train"]
