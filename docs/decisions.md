@@ -230,8 +230,15 @@
   - **Latency:** p95 of `/classify` above **2.5 s** over 30 minutes → `warning`. A request of 1,000 flights takes about 0.14 s.
   - **Service alerts look at the last hour and fire on any occurrence**, instead of "holding for 5 minutes". The leaderboard sends one request every 30 minutes, so a 5-minute rate is empty most of the time, and one failed request is 1,000 flights lost, not a spike. This covers a 5xx, a live flight answered by the fallback and a lost log line (`critical`), and a 422 on `/classify` (`warning`).
   - **Added:** API or job down, a monitoring round failing or late, `version_mismatch` (`critical`), and no live flight for 3 hours (`warning`: the leaderboard paused, or the API is unreachable from it).
-  - Alerts are seen in Prometheus and on the Grafana dashboard (`deploy/vm3/grafana/`, also a file in the repository), both on VM3's localhost and reached over SSH like MLflow. Notifications (e.g. a Discord webhook) are not set up: they need a secret on VM3.
-- **Status:** Implemented (2026-12-09).
+  - Alerts are seen in Prometheus and on the Grafana dashboard (`deploy/app/grafana/`, also a file in the repository), both on VM3's localhost and reached over SSH like MLflow. Notifications (e.g. a Discord webhook) are not set up: they need a secret on VM3.
+- **Update (2026-12-10, Lucas), performance that is always visible, and system metrics:** the first dashboard showed no macro-F1 with 126,000 labelled flights in the logs: the window needed exactly 7 dates with 99% of their labels, read from 4 days of files, and only from the served version, so every promotion would have emptied it for about 3 days. Now:
+  - the performance window holds the last **1 to 7** dates with at least **95%** of their labels; the performance and subgroup alerts still wait for all 7, because their limits come from 7-date windows;
+  - macro-F1, accuracy and the delay recalls are also published **per flight date**, for every model version in the last 14 days of logs, next to the share of flights on time (the accuracy of always answering `on_time`);
+  - input drift uses every flight, whichever model answered it, so a promotion does not reset it; prediction drift still waits for 7 dates of the served model;
+  - F1, precision and recall are published for the three classes (before, only some of them);
+  - the VM's CPU, memory and disk are collected by `node-exporter`, a new container of the same compose project, and shown with the API's error rate and the memory and CPU of the API and the job. Alerts (`warning`): disk above 85%, memory above 90%, or these metrics missing;
+  - the test baselines are always published, and `version_mismatch` alerts after 1 hour, since it is normal until a new model answers its first live request.
+- **Status:** Implemented (2026-12-09), updated 2026-12-10.
 - **Owner:** Bernardo (Area D)
 
 ## D-019: Train from a branch before merging (2026-11-25)

@@ -3,7 +3,8 @@
 #
 # Two levels: warning = look into it, critical = act. Each alert says what to do in `action`.
 # Drift alone never triggers retraining: it says the data changed, not that the model got worse
-# (D-017). Only a performance alert, confirmed by the labels, is a reason to retrain.
+# (D-017). Only a performance alert, confirmed by the labels, is a reason to retrain. The limits come
+# from windows of 7 dates, so performance alerts wait until the window holds all 7.
 #
 # Service alerts look at the last hour and fire on any occurrence. The leaderboard sends one request
 # of 1,000 flights every 30 minutes, so a 5-minute rate is empty most of the time, and one failed
@@ -66,6 +67,32 @@ groups:
           summary: "No live flight classified for 3 hours"
           action: "The leaderboard sends 1,000 flights every 30 min: is the API reachable on port 8080, is the leaderboard paused?"
 
+  - name: system
+    rules:
+      - alert: DiskAlmostFull
+        expr: 100 * (1 - max(node_filesystem_avail_bytes{mountpoint="/", fstype!="rootfs"}) / max(node_filesystem_size_bytes{mountpoint="/", fstype!="rootfs"})) > 85
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The VM's disk is {{ $value | printf \"%.0f\" }}% full (limit 85%)"
+          action: "docker system df and du -sh /opt/flight-delay-mlops/*: a full disk makes the API lose prediction logs (D-013)."
+
+      - alert: MemoryAlmostFull
+        expr: 100 * (1 - max(node_memory_MemAvailable_bytes) / max(node_memory_MemTotal_bytes)) > 90
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The VM uses {{ $value | printf \"%.0f\" }}% of its memory (limit 90%)"
+          action: "docker stats: the system may kill the API when memory runs out. The monitoring job can read fewer days (MONITOR_LOG_DAYS)."
+
+      - alert: SystemMetricsDown
+        expr: up{job="node"} == 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "No CPU, memory or disk metrics of the VM"
+          action: "docker logs flight-node-exporter: until it is back, a full disk raises no alert."
+
   - name: monitoring-job
     rules:
       - alert: MonitorDown
@@ -85,7 +112,7 @@ groups:
 
       - alert: ModelVersionMismatch
         expr: flight_monitor_version_mismatch == 1
-        for: 15m
+        for: 1h                     # normal after a deploy, until the new model answers its first live request
         labels: {severity: critical}
         annotations:
           summary: "The API serves another model version than the monitoring files"
@@ -147,6 +174,7 @@ groups:
         expr: >
           flight_monitor_performance{metric="macro_f1"} < flight_monitor_baseline{metric="macro_f1"} - 0.03
           and flight_monitor_performance{metric="macro_f1"} >= flight_monitor_baseline{metric="macro_f1"} - 0.05
+          and on (job) flight_monitor_window_dates{window="performance"} >= 7
         for: 15m
         labels: {severity: warning}
         annotations:
@@ -154,7 +182,9 @@ groups:
           action: "Healthy windows of the champion never dropped more than 0.02 (notebook 04): compare per-class recall and subgroups."
 
       - alert: PerformanceBelowBaseline
-        expr: flight_monitor_performance{metric="macro_f1"} < flight_monitor_baseline{metric="macro_f1"} - 0.05
+        expr: >
+          flight_monitor_performance{metric="macro_f1"} < flight_monitor_baseline{metric="macro_f1"} - 0.05
+          and on (job) flight_monitor_window_dates{window="performance"} >= 7
         for: 15m
         labels: {severity: critical}
         annotations:
@@ -162,7 +192,9 @@ groups:
           action: "Performance dropped, confirmed by the labels: retrain on recent data, test it (Holdout) and promote it if better."
 
       - alert: SubgroupBelowBaseline
-        expr: flight_monitor_group_macro_f1 < flight_monitor_group_baseline_macro_f1 - 0.08
+        expr: >
+          flight_monitor_group_macro_f1 < flight_monitor_group_baseline_macro_f1 - 0.08
+          and on (job) flight_monitor_window_dates{window="performance"} >= 7
         for: 15m
         labels: {severity: warning}
         annotations:

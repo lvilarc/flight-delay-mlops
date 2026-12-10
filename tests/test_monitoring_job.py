@@ -74,20 +74,50 @@ def test_a_full_round_publishes_drift_performance_and_groups(tmp_path):
     assert value("flight_monitor_last_run_timestamp_seconds") > 0
 
 
-def test_logs_from_a_new_model_raise_the_mismatch_and_compute_nothing(tmp_path):
+def test_each_labelled_date_gets_its_scores(tmp_path):
+    result, value = round_on(tmp_path)
+    assert [day["date"] for day in result["daily"]] == [d.isoformat() for d in FL_DATES[:8]]   # the 9th is arriving
+    first = {"flight_date": "2024-02-01", "model_version": "9"}
+    assert value("flight_monitor_daily_flights", first) == 30
+    assert value("flight_monitor_daily_performance", first | {"metric": "accuracy"}) == 1.0
+    assert value("flight_monitor_daily_performance", first | {"metric": "on_time_share"}) == 1.0
+
+
+def test_a_promotion_does_not_empty_the_dashboard(tmp_path):
+    """v8 served the first 5 dates, v9 the rest: inputs use all of them, the scores only v9's 3 complete dates."""
+    result, value = round_on(tmp_path, versions=("8", "9"))
+    assert not result["version_mismatch"]
+    assert value("flight_monitor_window_dates", {"window": "drift"}) == 7
+    assert value("flight_monitor_feature_psi", {"feature": "DEST"}) is not None
+    assert math.isnan(value("flight_monitor_prediction_psi"))                  # v9 has no 7 dates yet
+    assert value("flight_monitor_window_dates", {"window": "performance"}) == 3
+    assert value("flight_monitor_window_flights", {"window": "performance"}) == 90
+    assert {day["model_version"] for day in result["daily"]} == {"8", "9"}
+
+
+def test_logs_from_a_new_model_raise_the_mismatch_and_compare_nothing(tmp_path):
     """v14 was promoted but the files are still v9's: the job refuses to compare them."""
     result, value = round_on(tmp_path, versions=("9", "14"))
     assert result["version_mismatch"]
     assert value("flight_monitor_version_mismatch") == 1
     assert value("flight_monitor_feature_psi", {"feature": "DEST"}) is None
+    assert value("flight_monitor_performance", {"metric": "macro_f1"}) is None
+    assert value("flight_monitor_daily_flights", {"flight_date": "2024-02-07", "model_version": "14"}) == 30
     assert math.isnan(value("flight_monitor_prediction_psi"))
 
 
-def test_too_few_dates_leave_the_windows_empty(tmp_path):
+def test_with_few_dates_performance_is_scored_and_drift_waits(tmp_path):
     _, value = round_on(tmp_path, dates=FL_DATES[:5])          # only 4 complete dates
     assert value("flight_monitor_window_flights", {"window": "drift"}) == 0
     assert math.isnan(value("flight_monitor_fallback_share"))
+    assert value("flight_monitor_window_dates", {"window": "performance"}) == 4
+    assert value("flight_monitor_performance", {"metric": "accuracy"}) == 1.0
+
+
+def test_the_test_baseline_is_published_without_any_label(tmp_path):
+    _, value = round_on(tmp_path, dates=FL_DATES[:1])          # the only date is still arriving
     assert value("flight_monitor_performance", {"metric": "macro_f1"}) is None
+    assert value("flight_monitor_baseline", {"metric": "macro_f1"}) == 0.5
 
 
 def test_a_group_below_200_flights_is_not_published(tmp_path):

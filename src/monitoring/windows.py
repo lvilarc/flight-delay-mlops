@@ -5,10 +5,11 @@ arriving and only the dates before it are complete. A window of a few hours woul
 evening flights; a window of whole dates compares like with like.
 
 - Drift window: the last 7 complete dates. Drift needs no label, so it is up to date.
-- Performance window: the last 7 complete dates on which (almost) every flight has its label. Labels
+- Performance window: up to 7 complete dates, the last ones with at least 95% of their labels. Labels
   arrive up to 10 hours after the prediction, so the newest complete dates are usually still
-  waiting; scoring them early would score the flights whose outcome happened to come first. The
-  minimum share is 99%, not 100%, so one lost label does not hold a date back forever.
+  waiting; scoring them early would score the flights whose outcome happened to come first. It
+  starts with a single date, so there is a score from the first labeled date on; the job publishes
+  how many dates it holds, and the alerts wait for all 7.
 """
 
 from datetime import date
@@ -16,7 +17,7 @@ from datetime import date
 import pandas as pd
 
 WINDOW_DATES = 7            # D-015: 7 whole flight dates, sliding one date at a time
-MIN_LABELED_SHARE = 0.99    # share of a date's flights that must have their label to score it
+MIN_LABELED_SHARE = 0.95    # share of a date's flights that must have their label to score it
 
 
 def complete_dates(flights: pd.DataFrame) -> list[date]:
@@ -33,21 +34,19 @@ def labeled_dates(flights: pd.DataFrame, min_share: float = MIN_LABELED_SHARE) -
 
 
 def last_dates(flights: pd.DataFrame, dates: list[date], n: int = WINDOW_DATES) -> pd.DataFrame:
-    """The flights of the last `n` of `dates`. Empty while fewer than `n` dates exist: a window
-    shorter than 7 dates would not be comparable with the next ones."""
-    chosen = dates[-n:]
-    if len(chosen) < n:
-        return flights.iloc[0:0]
-    return flights[flights["FL_DATE"].isin(chosen)]
+    """The flights of the last `n` of `dates` (of all of them when there are fewer)."""
+    return flights[flights["FL_DATE"].isin(dates[-n:])]
 
 
 def drift_window(flights: pd.DataFrame, n: int = WINDOW_DATES) -> pd.DataFrame:
-    """The flights of the last `n` complete dates, with or without label."""
-    return last_dates(flights, complete_dates(flights), n)
+    """The flights of the last `n` complete dates, with or without label. Empty while there are fewer:
+    PSI on a few dates alarms on normal data (a single date has a single weekday, D-015)."""
+    dates = complete_dates(flights)
+    return last_dates(flights, dates, n) if len(dates) >= n else flights.iloc[0:0]
 
 
 def performance_window(flights: pd.DataFrame, n: int = WINDOW_DATES,
                        min_share: float = MIN_LABELED_SHARE) -> pd.DataFrame:
-    """The labeled flights of the last `n` complete dates that have (almost) all their labels."""
+    """The labeled flights of the last `n` complete dates with (almost) all their labels, or of fewer dates."""
     window = last_dates(flights, labeled_dates(flights, min_share), n)
     return window[window["label"].notna()]

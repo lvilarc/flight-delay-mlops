@@ -15,6 +15,7 @@ Drift (no label needed, on the drift window):
 Performance (on the performance window, flights with their label, answered by the model):
 - performance: macro_f1, accuracy and precision/recall/f1 per class, with evaluate.py from
   training, so production and test numbers come from the same code (D-014);
+- daily_performance: the same scores per flight date, for the trend;
 - group_performance: macro_f1 per carrier and per origin airport with at least N flights in the
   window, next to that group's own macro_f1 on the test period (D-016). Smaller groups are left
   out: a few unusual flights would swing their score.
@@ -25,7 +26,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.monitoring import drift
+from src.monitoring import drift, windows
 from src.training import evaluate
 
 MIN_GROUP_FLIGHTS = 200     # D-016: a subgroup is scored only with at least N flights in the window
@@ -89,6 +90,21 @@ def performance(window: pd.DataFrame) -> dict[str, float]:
         return {"flights": 0}
     metrics = evaluate.classification_metrics(flights["label"].astype(str), flights["prediction"].astype(str))
     return {"flights": len(flights), **metrics}
+
+
+def daily_performance(flights: pd.DataFrame) -> list[dict[str, Any]]:
+    """The scores of each labeled flight date, one entry per date and model version, oldest first.
+
+    Every version in the logs is kept, not only the served one, so the history survives a promotion.
+    on_time_share is the share of flights that were on time: the accuracy of always answering
+    on_time, which tells a bad model from a day with many delays.
+    """
+    rows = scored(flights[flights["FL_DATE"].isin(windows.labeled_dates(flights))])
+    result = []
+    for (day, version), group in rows.groupby([rows["FL_DATE"], rows["model_version"].astype(str)]):
+        result.append({"date": day.isoformat(), "model_version": version, **performance(group),
+                       "on_time_share": float((group["label"] == "on_time").mean())})
+    return result
 
 
 def group_performance(window: pd.DataFrame, evaluation: Mapping[str, Any],

@@ -1,4 +1,4 @@
-# Prometheus on VM3 (D-017): scrapes the API and the monitoring job over the compose network and
+# Prometheus on VM3 (D-017): scrapes the API, the monitoring job and the VM over the compose network and
 # evaluates the alert rules of alert_rules.yml. Shipped with deploy/app/ by the Deploy workflow.
 global:
   scrape_interval: 30s          # the API answers one leaderboard request every 30 min; the job
@@ -15,3 +15,7 @@ scrape_configs:
   - job_name: monitor           # src/monitoring/job.py: the model, over the 7-date windows
     static_configs:
       - targets: ["monitor:9105"]
+
+  - job_name: node              # node-exporter: CPU, memory and disk of the VM itself
+    static_configs:
+      - targets: ["node-exporter:9100"]
