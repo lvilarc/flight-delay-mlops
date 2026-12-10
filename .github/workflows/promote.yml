@@ -3,10 +3,11 @@
 # The decision is a person's: compare the test numbers of @challenger and @champion in the MLflow
 # registry (tags test_expected_cost and test_macro_f1, set by Holdout), then click Run workflow.
 # There is no input: only the current challenger can be promoted. It refuses when there is no
-# challenger, when it was never tested, or when it already is the champion. The new champion is
-# tagged previous_champion, the version to go back to in a rollback.
+# challenger, when it was never tested, when it never passed its staging deploy on VM2 (D-023), or
+# when it already is the champion. The new champion is tagged previous_champion, the version to go
+# back to in a rollback.
 #
-# Promoting does not deploy: delivering the champion to the API is a separate step (D-020).
+# Promoting does not deploy: Deploy starts after it and delivers the champion to VM3 (D-022).
 #
 # Start it from GitHub: Actions -> Promote -> Run workflow, on main.
 

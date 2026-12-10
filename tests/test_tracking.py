@@ -252,12 +252,14 @@ def test_a_document_logged_on_a_version_can_be_downloaded_back(store, model_and_
     assert path.read_text().strip().startswith("{")
 
 
-def registered_and_tested(store, model, X, expected_cost=0.3):
-    """A registered version that went through Holdout: it has test numbers and is the challenger."""
+def registered_and_tested(store, model, X, expected_cost=0.3, staged=True):
+    """A registered version that went through Holdout (test numbers, challenger) and, by default, staging."""
     version, _ = register_version(store, model, X)
     report = {"metrics": all_metrics(expected_cost), "confusion": [[1, 0, 0]] * 3, "flights": 3}
     tracking.log_test_evaluation(version, report)
     assert tracking.set_challenger(version)
+    if staged:
+        tracking.mark_staged(version, "flight-api:test")
     return version
 
 
@@ -315,3 +317,21 @@ def test_rollback_puts_the_previous_champion_back(store, model_and_data):
     assert tracking.rollback_champion() == (first, second)
     assert tracking.alias_version(tracking.CHAMPION_ALIAS) == first
     assert tracking.alias_version(tracking.CHALLENGER_ALIAS) == second
+
+
+def test_promote_needs_a_passed_staging_deploy(store, model_and_data):
+    """A challenger never deployed to staging, or whose last staging deploy failed, is not promoted."""
+    model, X = model_and_data
+    version = registered_and_tested(store, model, X, staged=False)
+    with pytest.raises(RuntimeError, match="staging deploy"):
+        tracking.promote_challenger()
+
+    tracking.mark_staged(version, "flight-api:abc")
+    tracking.mark_staged(version, None)
+    with pytest.raises(RuntimeError, match="staging deploy"):
+        tracking.promote_challenger()
+
+    tracking.mark_staged(version, "flight-api:def")
+    assert tracking.promote_challenger() == (version, None)
+    tags = mlflow.MlflowClient().get_model_version(tracking.REGISTERED_MODEL, version).tags
+    assert tags[tracking.STAGED_TAG] == "flight-api:def"

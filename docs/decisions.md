@@ -320,5 +320,14 @@
   - *Deploy* also exports the champion's monitoring files (`src/monitoring/bundle.py`) and sends the monitoring image. `deploy.sh` swaps `model/` and `monitoring/` together, recreates both containers, checks that the job's `/metrics` reports the champion's version, and rolls back both on failure.
   - If a deploy started by *Promote* fails, `@champion` is moved back to the version it replaced (`promote.py --rollback`, from the `previous_champion` tag), so MLflow never names a champion that VM3 does not serve. A manual redeploy never moves the alias.
   - One more setup line on VM3: `sudo mkdir -p /opt/flight-delay-mlops/monitoring && sudo chown -R deploy:deploy /opt/flight-delay-mlops/monitoring`.
-- **Status:** Implemented. First deploy pending; it also moves the D-020 container to the `flight-api` compose project.
+- **Status:** Deployed on 2026-12-08 (commit `1a4478b`): `/health` reports v9, the monitor has v9's files and read 134,000 live flights in its first round, and `deployed.env` records the release. The D-020 container was replaced by the `flight-api` compose project.
+- **Owner:** Lucas
+
+## D-023: Staging on VM2 for the infrastructure, not the model (2026-12-09)
+- **Context:** Since D-022 every deploy is automated, but it has only one target: VM3, which answers the leaderboard. A change to the deploy (`deploy.sh`, the compose file, a new container) and above all the rollback could only be tried there. The rollback only runs when something has already gone wrong, so a bug in it would show up at the worst moment, on the production server.
+- **Decision:**
+  - **VM2 is staging, VM3 production, the same deploy for both.** `deploy.yml` takes a target: `staging` deploys `@challenger` to VM2 and runs after every successful *Holdout*; `production` deploys `@champion` to VM3 and runs after *Promote*. Same images, same `deploy.sh`, compose file and checks, same paths. The registry aliases become real environments: `challenger` = Staging, `champion` = Production.
+  - **Promote requires a passed staging deploy.** A successful staging deploy tags the version `staging_deploy=<API image>`; a failed one removes the tag. `promote_challenger` refuses a challenger without it, so a model that does not load or answer, or that does not work with the current API image, is stopped on VM2.
+  - **Rollbacks are tested on purpose.** A manual run with `break_model` (staging only) empties the model files before upload: the API falls back to the heuristic, `/health` no longer reports the version, and `deploy.sh` must restore the previous model and images. The run fails, as it should, and shows the recovery. It leaves the version's staging tag as it was.
+- **Setup on VM2:** the D-022 block with VM2 in place of VM3 (the `deploy` user in the `docker` group, `/opt/flight-delay-mlops/{model,monitoring,logs,deploy}` owned by `deploy`, the same public key from VM1 with `from="10.17.0.150"`), Docker with the compose plugin, and VM2's address (`10.17.0.252`) in `deploy.yml`. The first staging deploy has nothing to roll back to: if it fails, `deploy.sh` stops the new containers.
 - **Owner:** Lucas
