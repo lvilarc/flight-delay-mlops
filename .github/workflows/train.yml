@@ -57,10 +57,13 @@ jobs:
           echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
 
       # Only the commit's data/raw.dvc is needed: the code to train comes from the image.
+      # In its own folder: the runner's workspace is shared by every workflow of the repo, and a
+      # sparse checkout there stays sparse for the next one (CI then found no pyproject.toml).
       - name: Get the commit's data version
         uses: actions/checkout@v4
         with:
           ref: ${{ env.COMMIT }}
+          path: data-version
           sparse-checkout: data/raw.dvc
           sparse-checkout-cone-mode: false
 
@@ -68,6 +71,7 @@ jobs:
       # VM1's clone has checked out; the file count and total size catch CSVs added, removed or
       # replaced in data/raw without `dvc add`. Commits from before DVC have no data/raw.dvc.
       - name: Check data version
+        working-directory: data-version
         run: |
           if [[ ! -f data/raw.dvc ]]; then
             echo "::notice::$COMMIT has no data/raw.dvc (before DVC): data version not checked."

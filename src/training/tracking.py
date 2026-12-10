@@ -55,6 +55,7 @@ REGISTERED_MODEL = "flight-delay"
 CHALLENGER_ALIAS = "challenger"     # the version chosen and tested (holdout.py --challenger), D-006
 CHAMPION_ALIAS = "champion"         # what the API serves; only the challenger can become it (promote.py)
 TESTED_TAG = "test_expected_cost"   # set by log_test_evaluation: a version without it was never tested
+STAGED_TAG = "staging_deploy"       # set by deploy.yml after the version passed its deploy to VM2 (D-023)
 TEST_REPORT = "test_evaluation.json"    # holdout.py's report, an artifact of the version's run
 DRIFT_REFERENCE = "drift_reference.json"    # src/monitoring/reference.py's output, same place
 
@@ -100,21 +101,6 @@ def _git_branch() -> str:
             or _git("rev-parse", "--abbrev-ref", "HEAD") or "unknown")
 
 
-def _git_dirty() -> str:
-    """Whether the run uses uncommitted code: "true", "false", or "unknown" if it cannot be told.
-
-    GIT_DIRTY comes first, baked into the training image like GIT_COMMIT. Without it or git the
-    answer is "unknown", never "false": a run must not claim clean code that nobody checked.
-    """
-    baked = os.getenv("GIT_DIRTY")
-    if baked:
-        return baked
-    status = _git("status", "--porcelain")
-    if status is None:
-        return "unknown"
-    return str(bool(status)).lower()
-
-
 def _author() -> str:
     """Who started the run: the GitHub user in CI, else the git user name, else the OS user."""
     return os.getenv("GITHUB_ACTOR") or _git("config", "user.name") or getpass.getuser()
@@ -146,7 +132,6 @@ def start_run(model_name: str, raw_dir: str | Path) -> Generator[mlflow.ActiveRu
     tags = {
         "git_commit": _git_commit(),
         "git_branch": _git_branch(),
-        "git_dirty": _git_dirty(),
         "author": _author(),
         "data_version": data_version(raw_dir),
     }
@@ -377,15 +362,19 @@ def set_challenger(version: str) -> bool:
 def promote_challenger() -> tuple[str, str | None]:
     """Move champion to the current challenger. Returns the new and the previous champion versions.
 
-    Only the challenger can be promoted, only once it has test numbers, and not if it already is the
-    champion. The new champion gets a previous_champion tag, so a rollback knows where to go back.
+    Only the challenger can be promoted, only once it has test numbers and passed its staging deploy
+    (D-023), and not if it already is the champion. The new champion gets a previous_champion tag,
+    so a rollback knows where to go back.
     """
     challenger = alias_version(CHALLENGER_ALIAS)
     if challenger is None:
         raise RuntimeError("No challenger to promote: test a version first (Holdout)")
     client = MlflowClient()
-    if TESTED_TAG not in client.get_model_version(REGISTERED_MODEL, challenger).tags:
+    tags = client.get_model_version(REGISTERED_MODEL, challenger).tags
+    if TESTED_TAG not in tags:
         raise RuntimeError(f"Challenger v{challenger} has no test numbers: run Holdout on it first")
+    if STAGED_TAG not in tags:
+        raise RuntimeError(f"Challenger v{challenger} has not passed a staging deploy: run Deploy to staging")
     previous = alias_version(CHAMPION_ALIAS)
     if previous == challenger:
         raise RuntimeError(f"Challenger v{challenger} already is the champion: nothing to promote")
@@ -434,3 +423,18 @@ def rollback_champion() -> tuple[str, str]:
     client.set_registered_model_alias(REGISTERED_MODEL, CHAMPION_ALIAS, previous)
     client.set_registered_model_alias(REGISTERED_MODEL, CHALLENGER_ALIAS, current)
     return previous, current
+
+
+def mark_staged(version: str, image: str | None) -> None:
+    """Record that `version` passed its staging deploy (with `image`), or with None that it failed.
+
+    Promote requires the mark (promote_challenger), so a model that does not load or answer on VM2,
+    or that only works with an older API image, never reaches production. A failed staging deploy
+    removes an older mark: the version has to pass again with the current image.
+    """
+    client = MlflowClient()
+    if image is None:
+        if STAGED_TAG in client.get_model_version(REGISTERED_MODEL, version).tags:
+            client.delete_model_version_tag(REGISTERED_MODEL, version, STAGED_TAG)
+    else:
+        client.set_model_version_tag(REGISTERED_MODEL, version, STAGED_TAG, image)
