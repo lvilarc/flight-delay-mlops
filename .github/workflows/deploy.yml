@@ -53,9 +53,12 @@ jobs:
           echo "MONITOR_IMAGE=$REGISTRY/flight-monitor:$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "SSH=ssh -i $HOME/.ssh/deploy_vm3 -o BatchMode=yes -o ConnectTimeout=10" >> "$GITHUB_ENV"
 
+      # In its own folder: the runner's workspace is shared by every workflow of the repo, and a
+      # sparse checkout there stays sparse for the next one (CI then found no pyproject.toml).
       - name: Get the deploy files
         uses: actions/checkout@v4
         with:
+          path: deploy-files
           sparse-checkout: |
             deploy/vm3
             scripts/smoke_test_api.sh
@@ -104,7 +107,7 @@ jobs:
             tar -C "export/$folder" -cz . | $SSH "$VM3" \
               "rm -rf $REMOTE/$folder.new && mkdir -p $REMOTE/$folder.new && tar -xz -C $REMOTE/$folder.new"
           done
-          tar -cz -C deploy/vm3 docker-compose.yml deploy.sh -C ../../scripts smoke_test_api.sh | $SSH "$VM3" \
+          tar -cz -C deploy-files/deploy/vm3 docker-compose.yml deploy.sh -C ../../scripts smoke_test_api.sh | $SSH "$VM3" \
             "mkdir -p $REMOTE/deploy && tar -xz -C $REMOTE/deploy"
 
       - name: Deploy on VM3
