@@ -98,6 +98,7 @@ def test_performance_uses_the_training_metric_on_model_answers_with_a_label():
     assert result["flights"] == len(data) - 2
     assert result["macro_f1"] == 1.0
     assert "recall_severe_delay" in result
+    assert 0.0 <= result["on_time_share"] <= 1.0
 
 
 def test_no_scored_flight_gives_only_the_count():
