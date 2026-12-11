@@ -237,6 +237,7 @@
   - input drift uses every flight, whichever model answered it, so a promotion does not reset it; prediction drift still waits for 7 dates of the served model;
   - F1, precision and recall are published for the three classes (before, only some of them);
   - the VM's CPU, memory and disk are collected by `node-exporter`, a new container of the same compose project, and shown with the API's error rate and the memory and CPU of the API and the job. Alerts (`warning`): disk above 85%, memory above 90%, or these metrics missing;
+  - the dashboard is built by `scripts/build_dashboard.py`, which writes the JSON Grafana reads: edit the script, run it and commit both. The model section shows only the model in production, against its own test score; comparing versions is *Holdout*'s job, on the same flights. Dates still waiting for labels are listed with the share they have;
   - the test baselines are always published, and `version_mismatch` alerts after 1 hour, since it is normal until a new model answers its first live request.
 - **Status:** Implemented (2026-12-09), updated 2026-12-10.
 - **Owner:** Bernardo (Area D)

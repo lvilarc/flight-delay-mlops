@@ -63,7 +63,8 @@ PERFORMANCE_METRICS = ["macro_f1", "accuracy",
                        "f1_on_time", "f1_moderate_delay", "f1_severe_delay",
                        "recall_on_time", "recall_moderate_delay", "recall_severe_delay",
                        "precision_on_time", "precision_moderate_delay", "precision_severe_delay"]
-DAILY_METRICS = ["macro_f1", "accuracy", "recall_moderate_delay", "recall_severe_delay", "on_time_share"]
+DAILY_METRICS = ["macro_f1", "accuracy", "recall_on_time", "recall_moderate_delay", "recall_severe_delay",
+                 "on_time_share", "labelled_share"]
 
 
 def load_files(folder: str | Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -179,7 +180,7 @@ class Metrics:
         self.fallback_share.set(result.get("fallback_share", math.nan))
 
         if "performance" in result:
-            for metric in PERFORMANCE_METRICS:
+            for metric in [*PERFORMANCE_METRICS, "on_time_share"]:     # on_time_share has no test baseline
                 if metric in result["performance"]:
                     self.performance.labels(metric).set(result["performance"][metric])
         for group, values in result.get("groups", {}).items():

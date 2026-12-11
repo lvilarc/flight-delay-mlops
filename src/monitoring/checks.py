@@ -29,6 +29,7 @@ import pandas as pd
 from src.monitoring import drift, windows
 from src.training import evaluate
 
+MIN_DAILY_LABELED_SHARE = 0.5   # a flight date gets its own scores from this share of labels on
 MIN_GROUP_FLIGHTS = 200     # D-016: a subgroup is scored only with at least N flights in the window
 
 
@@ -84,26 +85,31 @@ def scored(window: pd.DataFrame) -> pd.DataFrame:
 
 
 def performance(window: pd.DataFrame) -> dict[str, float]:
-    """The D-014 metrics of the model on the window, and how many flights they come from."""
+    """The D-014 metrics of the model on the window, and how many flights they come from.
+
+    on_time_share is the share of flights that were on time: the accuracy of always answering
+    on_time, which tells a bad model from a day with many delays.
+    """
     flights = scored(window)
     if not len(flights):
         return {"flights": 0}
     metrics = evaluate.classification_metrics(flights["label"].astype(str), flights["prediction"].astype(str))
-    return {"flights": len(flights), **metrics}
+    return {"flights": len(flights), **metrics, "on_time_share": float((flights["label"] == "on_time").mean())}
 
 
 def daily_performance(flights: pd.DataFrame) -> list[dict[str, Any]]:
-    """The scores of each labeled flight date, one entry per date and model version, oldest first.
+    """The scores of each complete flight date, one entry per date and model version, oldest first.
 
     Every version in the logs is kept, not only the served one, so the history survives a promotion.
-    on_time_share is the share of flights that were on time: the accuracy of always answering
-    on_time, which tells a bad model from a day with many delays.
+    A date is shown from half of its labels on, with labelled_share saying how many it has: the
+    performance window is stricter (windows.py), but a date waiting for labels must not just vanish.
     """
-    rows = scored(flights[flights["FL_DATE"].isin(windows.labeled_dates(flights))])
+    rows = by_model(flights[flights["FL_DATE"].isin(windows.labeled_dates(flights, MIN_DAILY_LABELED_SHARE))])
     result = []
     for (day, version), group in rows.groupby([rows["FL_DATE"], rows["model_version"].astype(str)]):
-        result.append({"date": day.isoformat(), "model_version": version, **performance(group),
-                       "on_time_share": float((group["label"] == "on_time").mean())})
+        if group["label"].notna().any():
+            result.append({"date": day.isoformat(), "model_version": version, **performance(group),
+                           "labelled_share": float(group["label"].notna().mean())})
     return result
 
 
