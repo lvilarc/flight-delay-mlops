@@ -300,3 +300,23 @@
 - **How it is tested:** (1) with production's real score, nothing should start; (2) with a simulated drop on VM2, the check should say "retrain", but staging never starts one; (3) the `force` button runs the whole process by hand, on production's data.
 - **Trade-off:** Five dates are a small test, so a small difference may be luck. The 0.03 limit comes from v9 (D-017).
 - **Owner:** Lucas
+
+## D-025: Human-approved promotion recommendation (2026-12-10)
+- **Context:** A successful staging deploy proves the API can serve the challenger, but does not show whether it is a better model than the champion. Comparing scores from different test cohorts is misleading, and the final production decision must remain with a person.
+- **Decision:** After a successful staging deploy and latency benchmark, `deploy.yml` runs `src.training.recommend_promotion` and adds its report to the GitHub Actions summary. It never changes MLflow aliases; the separate *Promote* workflow remains an explicit human action.
+- **Comparison eligibility:** Both Holdout reports must exist and match on test period, DVC evaluation-data version, evaluated flight count and true class distribution. If any value is absent or different, the report says the models are not comparable and does not recommend promotion. Re-run Holdout on both versions against the same data when needed.
+- **Initial recommendation gates:**
+
+  | Criterion | Initial gate |
+  |---|---|
+  | Macro-F1 | Challenger is strictly higher |
+  | Accuracy | No more than 0.05 (five percentage points) below champion |
+  | `severe_delay` recall | Equal to or higher than champion |
+  | Staging API p95 | Below 30 seconds for a batch of 1,000 flights |
+  | Staging health and smoke checks | Must pass before the comparison runs |
+
+- **Latency measurement:** `scripts/benchmark_api.sh` sends 100 sequential sandbox requests, each containing 1,000 valid sample records, to VM2 and calculates the nearest-rank p95. Each request has a 30-second timeout. The existing 2.5-second Prometheus warning (D-017) is a separate sustained production alert, not this initial promotion gate.
+- **Trade-offs:** Strictly better macro-F1 can still be a small, noisy difference; this first rule does not use confidence intervals or a minimum margin. The 0.05 accuracy tolerance permits a decline of up to five percentage points. The recommendation is advisory and the person should review the per-class and subgroup metrics in the Holdout reports before promoting.
+- **Update (2026-12-11):** The maximum accuracy decline was increased from 0.01 to 0.05 (five percentage points), while retaining the other gates.
+- **Status:** Implemented; thresholds are an initial proposal to review with the team.
+- **Owner:** Miguel

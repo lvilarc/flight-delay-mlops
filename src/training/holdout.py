@@ -182,6 +182,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "model_version": version,
         "run_id": run_id,
         "period": {"start": str(period[0]), "end": str(period[1])},
+        "evaluation_data_version": tracking.data_version(dataset.RAW_DIR),
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         **scores,
     }

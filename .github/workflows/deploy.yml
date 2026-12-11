@@ -116,6 +116,7 @@ jobs:
           sparse-checkout: |
             deploy/app
             scripts/smoke_test_api.sh
+            scripts/benchmark_api.sh
           sparse-checkout-cone-mode: false
 
       - name: Check MLflow and the target are reachable
@@ -186,7 +187,7 @@ jobs:
           done
           # deploy/app: compose file, deploy.sh, Prometheus config and rules, Grafana provisioning
           tar -cz -C deploy-files/deploy/app docker-compose.yml deploy.sh prometheus grafana \
-            -C ../../scripts smoke_test_api.sh | $SSH "$HOST" \
+            -C ../../scripts smoke_test_api.sh benchmark_api.sh | $SSH "$HOST" \
             "mkdir -p $REMOTE/deploy && tar -xz -C $REMOTE/deploy"
 
       - name: Deploy on the target
@@ -203,15 +204,45 @@ jobs:
             echo "- Result: \`$(tail -n 1 deploy.log)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Benchmark the staging API
+        id: benchmark
+        if: steps.deploy.outcome == 'success' && env.TARGET == 'staging' && env.BREAK_MODEL != 'true'
+        run: |
+          set +e
+          $SSH "$HOST" bash "$REMOTE/deploy/benchmark_api.sh" \
+            http://localhost:8080 100 1000 30 | tee benchmark.log
+          benchmark_status=${PIPESTATUS[0]}
+          set -e
+          p95=$(sed -n 's/^P95_SECONDS=//p' benchmark.log | tail -n 1)
+          if [[ -n "$p95" ]]; then
+            echo "STAGING_P95_SECONDS=$p95" >> "$GITHUB_ENV"
+            echo "- Staging API p95: \`${p95}s\` for 100 requests of 1,000 sandbox flights." \
+              >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Staging API p95 benchmark did not complete." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$benchmark_status" -ne 0 ]]; then
+            echo "::error::Staging API latency benchmark failed."
+            exit "$benchmark_status"
+          fi
+          [[ -n "$p95" ]] || { echo "::error::Benchmark did not report p95 latency."; exit 1; }
+
       # Promote requires this mark (D-023). A real staging failure removes an older mark; a broken
-      # model on purpose says nothing about the version, so the mark is left as it was.
+      # model or latency benchmark failure removes an older mark; a deliberately broken model
+      # says nothing about the version, so the mark is left as it was.
       - name: Record the staging result
+        id: staging-result
         if: always() && env.TARGET == 'staging' && env.BREAK_MODEL != 'true' && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure')
         env:
-          OUTCOME: ${{ steps.deploy.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
         run: |
           set -o pipefail
-          if [[ "$OUTCOME" == success ]]; then mark=(--staged "$VERSION" --image "$API_IMAGE"); else mark=(--unstaged "$VERSION"); fi
+          if [[ "$DEPLOY_OUTCOME" == success && "$BENCHMARK_OUTCOME" == success ]]; then
+            mark=(--staged "$VERSION" --image "$API_IMAGE")
+          else
+            mark=(--unstaged "$VERSION")
+          fi
           docker run --rm --network host -e MLFLOW_TRACKING_URI \
             --entrypoint python "$TRAIN_IMAGE" -m src.training.promote "${mark[@]}" | tee staged.log
           echo "- Staging: \`$(tail -n 1 staged.log)\`" >> "$GITHUB_STEP_SUMMARY"
@@ -224,6 +255,27 @@ jobs:
           docker tag "$TRAIN_IMAGE" "$REGISTRY/flight-train:staged"
           docker push "$REGISTRY/flight-train:staged"
           echo "- Production can now deploy \`${COMMIT:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Advisory only: this must not change aliases or invalidate a successful staging deploy.
+      - name: Recommend whether to promote the challenger
+        id: recommendation
+        if: steps.deploy.outcome == 'success' && steps.benchmark.outcome == 'success' && env.TARGET == 'staging' && env.BREAK_MODEL != 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          docker run --rm --network host -e MLFLOW_TRACKING_URI \
+            --entrypoint python "$TRAIN_IMAGE" -m src.training.recommend_promotion \
+            --staging-p95-seconds "$STAGING_P95_SECONDS" | tee recommendation.log
+          cat recommendation.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report recommendation failure
+        if: steps.recommendation.outcome == 'failure'
+        run: |
+          echo "::warning::The promotion recommendation could not be generated; staging remains valid and no MLflow alias was changed."
+          {
+            echo "### Promotion recommendation unavailable"
+            echo "The recommendation step failed. The staging result is unchanged and no alias was changed; review the step logs."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Only after Promote: a manual redeploy of the same champion must not move the alias
       - name: Roll back @champion

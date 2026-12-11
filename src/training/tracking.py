@@ -29,6 +29,7 @@ Usage from holdout.py (the test period of a registered version, logged into its 
 
 import getpass
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -356,6 +357,19 @@ def download_version_files(version: str, names: Sequence[str], dst: str | Path) 
     run_id = version_run(version)
     return [Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=name, dst_path=str(dst)))
             for name in names]
+
+
+def load_test_evaluation(version: str) -> dict[str, Any] | None:
+    """Load a version's Holdout report, or return None if Holdout has not logged one."""
+    run_id = version_run(version)
+    if TEST_REPORT not in {artifact.path for artifact in MlflowClient().list_artifacts(run_id)}:
+        return None
+
+    path = Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=TEST_REPORT))
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise TypeError(f"{TEST_REPORT} for model version {version} must contain a JSON object")
+    return report
 
 
 def log_comparison(report: Mapping[str, Any], table: str) -> None:
