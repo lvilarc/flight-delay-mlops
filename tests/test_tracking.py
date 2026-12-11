@@ -252,6 +252,26 @@ def test_a_document_logged_on_a_version_can_be_downloaded_back(store, model_and_
     assert path.read_text().strip().startswith("{")
 
 
+def test_holdout_report_can_be_loaded_for_a_registered_version(store, model_and_data):
+    """The recommendation can read Holdout JSON from the version's own training run."""
+    model, X = model_and_data
+    version, _ = register_version(store, model, X)
+    assert tracking.load_test_evaluation(version) is None
+
+    report = {
+        "model_version": version,
+        "period": {"start": "2023-07-01", "end": "2023-09-30"},
+        "evaluation_data_version": "dvc-test",
+        "flights": 3,
+        "true_shares": {"on_time": 0.67, "moderate_delay": 0.33, "severe_delay": 0.0},
+        "metrics": all_metrics(),
+        "confusion": [[2, 0, 0], [0, 1, 0], [0, 0, 0]],
+    }
+    tracking.log_test_evaluation(version, report)
+
+    assert tracking.load_test_evaluation(version) == report
+
+
 def registered_and_tested(store, model, X, expected_cost=0.3, staged=True):
     """A registered version that went through Holdout (test numbers, challenger) and, by default, staging."""
     version, _ = register_version(store, model, X)
