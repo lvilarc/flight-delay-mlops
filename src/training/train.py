@@ -68,17 +68,22 @@ def fit(
     config: dict[str, Any],
     groups: dict[str, list[str]],
     train: pd.DataFrame,
+    weights: Any = None,
 ) -> tuple[decision.DecisionClassifier, float]:
     """A new model for the config fitted on `train`, and how many seconds the fit took.
 
     The model is the pipeline wrapped with the decision rule (D-011). Each fold and the final model
-    get a new one, so nothing learned in one fold leaks into the next.
+    get a new one, so nothing learned in one fold leaks into the next. `weights` says how many
+    flights each row counts as (retrain.py); without it they all count the same.
     """
     name = config["model"]
     pipeline = build_pipeline(name, config["models"][name], config["seed"], groups)
     model = decision.DecisionClassifier(pipeline, **config["decision"])
+    extra = fit_params(name, groups)
+    if weights is not None:
+        extra["model__sample_weight"] = weights
     start = time.perf_counter()
-    model.fit(train[config["features"]], train["target"], **fit_params(name, groups))
+    model.fit(train[config["features"]], train["target"], **extra)
     return model, time.perf_counter() - start
 
 

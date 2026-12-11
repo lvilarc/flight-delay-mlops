@@ -1,0 +1,220 @@
+# Continuous training: retrain the model in production when its performance drops (VM1 runner, D-024).
+#
+#   check      every 6 hours, reads what the monitoring job on VM3 publishes: is macro-F1 of the last 7
+#              labelled dates more than `retrain.margin` (configs/train.yaml) below the test score?
+#   retrain    only if it is, or with `force`:
+#                1. copy the live logs from VM3 (read-only there), join flights and labels, check them
+#                   (src/training/live.py): broken data stops here;
+#                2. version the result with DVC, in the same cache and store as data/raw (D-021). Nothing
+#                   is committed: live.dvc is attached to the MLflow run;
+#                3. train the champion's settings on data/raw plus the older live dates
+#                   (src/training/retrain.py), keeping the newest labelled dates for the test;
+#                4. start Holdout on the new version, which scores it and the champion on those dates,
+#                   makes it @challenger and is followed by the staging deploy, like any other model.
+#
+# Nothing reaches production by itself: Promote stays a person's decision (D-006).
+#
+# By hand: Actions -> Retrain -> Run workflow, on main. `monitor: staging` only tests the check, with
+# a simulated drop on VM2: it says what it would do and never retrains.
+
+name: Retrain
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      monitor:
+        description: "production (VM3), or staging (VM2) to only test the check: it never retrains"
+        type: choice
+        options: [production, staging]
+        default: production
+      force:
+        description: "Production only: retrain whatever the check says, even without enough new dates"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write                                 # to start Holdout
+
+env:
+  REGISTRY: localhost:5001                       # Docker registry on VM1 (D-012)
+  DATA_REPO: /opt/flight-delay-mlops             # VM1's clone: holds the data and its data/raw.dvc (D-021)
+  DATA_DIR: /opt/flight-delay-mlops/data/raw     # raw BTS CSVs on VM1 (D-010)
+  MLFLOW_TRACKING_URI: http://localhost:5000     # MLflow binds to VM1's localhost only (D-007)
+  VM2: deploy@10.17.0.252                        # staging (D-023)
+  VM3: deploy@10.17.0.233                        # production (D-022)
+  REMOTE_LOGS: /opt/flight-delay-mlops/logs      # the API's prediction log on VM3 (D-013)
+  DVC: uvx --from dvc==3.67.1 dvc                # the version of D-021
+
+jobs:
+  check:
+    name: Check performance
+    runs-on: [self-hosted, vm1]
+    timeout-minutes: 10
+    outputs:
+      retrain: ${{ steps.check.outputs.retrain }}
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+      - name: Check branch
+        run: '[[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::Run Retrain on main."; exit 1; }'
+
+      - name: Compare the live score with the test score
+        id: check
+        env:
+          MONITOR: ${{ inputs.monitor || 'production' }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -o pipefail
+          host="$VM3"
+          if [[ "$MONITOR" == staging ]]; then host="$VM2"; fi
+          docker pull -q "$REGISTRY/flight-train:main"
+          ssh -i "$HOME/.ssh/deploy_vm3" -o BatchMode=yes -o ConnectTimeout=10 "$host" \
+            curl -fsS localhost:9105/metrics > metrics.txt \
+            || { echo "::error::Cannot read the monitoring job's metrics on $host"; exit 1; }
+          docker run --rm -i --entrypoint python "$REGISTRY/flight-train:main" \
+            -m src.training.trigger < metrics.txt | tee trigger.log
+          reason="$MONITOR: $(head -n 1 trigger.log)"
+          retrain=$(sed -n 's/^retrain=//p' trigger.log)
+          if [[ "$MONITOR" == staging ]]; then
+            reason="$reason. Test of the check only: it decided retrain=$retrain, nothing starts"
+            retrain=false
+          elif [[ "$FORCE" == true ]]; then
+            retrain=true
+            reason="forced by $GITHUB_ACTOR ($reason)"
+          fi
+          echo "retrain=$retrain" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Performance check"
+            echo "- $reason"
+            echo "- Retrain: **$retrain**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  retrain:
+    name: Retrain on the newest data
+    needs: check
+    if: needs.check.outputs.retrain == 'true'
+    runs-on: [self-hosted, vm1]
+    timeout-minutes: 360
+    concurrency:                                 # shares VM1 with training and Holdout
+      group: train
+      cancel-in-progress: false
+    env:
+      IMAGE: localhost:5001/flight-train:${{ github.sha }}
+      REASON: ${{ needs.check.outputs.reason }}
+    steps:
+      # In its own folder: the runner's workspace is shared by every workflow of the repo, and a
+      # sparse checkout there stays sparse for the next one (CI then found no pyproject.toml).
+      - name: Get main's data version and DVC config
+        uses: actions/checkout@v4
+        with:
+          path: data-version
+          sparse-checkout: |
+            data/raw.dvc
+            .dvc
+            .dvcignore
+            .gitignore
+          sparse-checkout-cone-mode: false
+
+      # Same check as train.yml (D-021): the raw data must be the version main records.
+      - name: Check raw data version
+        working-directory: data-version
+        run: |
+          field() { awk -v key="$1:" '$1 == key || $2 == key { print $NF; exit }' "$2"; }
+          want=$(field md5 data/raw.dvc)
+          have=$(field md5 "$DATA_REPO/data/raw.dvc")
+          files=$(find "$DATA_DIR" -maxdepth 1 -type f | wc -l)
+          bytes=$(find "$DATA_DIR" -maxdepth 1 -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+          if [[ "$want" != "$have" || "$files" != "$(field nfiles data/raw.dvc)" || "$bytes" != "$(field size data/raw.dvc)" ]]; then
+            echo "::error::main expects data $want, VM1 has $have with $files files, $bytes bytes. Run dvc status on VM1."
+            exit 1
+          fi
+          echo "RAW_VERSION=dvc-${want%.dir}" >> "$GITHUB_ENV"
+
+      - name: Check MLflow is reachable and pull the image
+        run: |
+          curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "::error::MLflow not reachable"; exit 1; }
+          docker pull "$IMAGE" || {
+            echo "::error::$IMAGE is not in the registry: wait for CI on main to finish, then run Retrain again."
+            exit 1
+          }
+
+      # The API may be writing the last line of a file while it is copied: tar then warns and returns
+      # 1, and the reader skips a line cut short.
+      - name: Copy the live logs from VM3
+        run: |
+          set -o pipefail
+          rm -rf live-logs && mkdir live-logs
+          ssh -i "$HOME/.ssh/deploy_vm3" -o BatchMode=yes -o ConnectTimeout=10 "$VM3" \
+            "cd $REMOTE_LOGS && { tar -cz labels-live-*.jsonl predictions-live-*.jsonl || [ \$? -eq 1 ]; }" \
+            | tar -xz -C live-logs
+          du -sh live-logs
+
+      - name: Join and check the live flights
+        run: |
+          set -o pipefail
+          mkdir -p data-version/data/live
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD/live-logs":/logs:ro -v "$DATA_DIR":/app/data/raw:ro -v "$PWD/data-version/data/live":/out \
+            --entrypoint python "$IMAGE" -m src.training.live --logs /logs --out /out/flights.csv | tee live.log
+          rm -rf live-logs
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.21"
+
+      # ~/live-data keeps the newest version, for Holdout. A copy: DVC's own files are read-only links.
+      - name: Version the live data with DVC
+        working-directory: data-version
+        run: |
+          $DVC add data/live
+          $DVC push data/live.dvc
+          version=$(awk '$2 == "md5:" { print $3; exit }' data/live.dvc)
+          echo "DATA_VERSION=$RAW_VERSION+live-${version%.dir}" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/live-data"
+          cp --remove-destination data/live/flights.csv data/live.dvc "$HOME/live-data/"
+
+      - name: Retrain
+        id: retrain
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -o pipefail
+          force=()
+          if [[ "$FORCE" == true ]]; then force=(--force); fi
+          docker run --rm --network host \
+            -v "$DATA_DIR":/app/data/raw:ro -v "$HOME/live-data":/app/data/live:ro \
+            -e MLFLOW_TRACKING_URI -e DATA_VERSION -e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_RUN_ID \
+            --entrypoint python "$IMAGE" -m src.training.retrain \
+            --reason "$REASON" --live-version-file data/live/live.dvc "${force[@]}" | tee retrain.log
+          version=$(tail -n 1 retrain.log | sed -n 's/.*registered flight-delay v\([0-9]\+\)$/\1/p')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Retraining"
+            echo "- Why: $REASON"
+            echo "- Live data: \`$(tail -n 1 live.log)\`"
+            echo "- Data version: \`$DATA_VERSION\`"
+            echo "- Result: \`$(tail -n 1 retrain.log)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Holdout waits for this job to end (same concurrency group), then Deploy to staging follows it
+      - name: Start Holdout on the new version
+        if: steps.retrain.outputs.version != ''
+        env:
+          TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.retrain.outputs.version }}
+        run: |
+          curl -fsS -X POST "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/holdout.yml/dispatches" \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            -d "{\"ref\": \"main\", \"inputs\": {\"version\": \"$VERSION\"}}"
+          echo "- Holdout started on v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf live-logs
+          docker rmi "$IMAGE" 2> /dev/null || true
+          docker image prune -f

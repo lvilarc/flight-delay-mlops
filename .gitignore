@@ -1,6 +1,8 @@
 # Raw data: the contents live in DVC on VM1, only data/raw.dvc is in git.
 # A plain path: DVC skips .dvc files under a `/data/*` + `!` exception pattern.
 /data/raw/
+# Live flights: versioned by the Retrain workflow, live.dvc is kept in MLflow (D-024)
+/data/live/
 .vscode/
 
 # Python cache & build
