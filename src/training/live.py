@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> Path:
                         help="last day of data/raw (default: read from its file names)")
     args = parser.parse_args(argv)
 
-    after = args.after or dataset.available_days()[1]
+    after = args.after or dataset.available_days(dataset.RAW_DIR)[1]
     flights = validate(collect(args.logs), after)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int | None:
 
     champion, config = champion_config(settings)
     name, features = config["model"], config["features"]
-    first_raw, last_raw = dataset.available_days()
+    first_raw, last_raw = dataset.available_days(dataset.RAW_DIR)
     train_end, test = live.split_dates(flights, settings["test_dates"])
     del flights
 
