@@ -12,6 +12,10 @@
 # numbers) leaves @challenger where it is. After a successful run, Deploy puts @challenger on
 # staging (VM2, D-023), which Promote requires.
 #
+# The champion is scored on the same test flights, and both go to the summary and to a run of their
+# own in MLflow (experiment flight-delay-holdout). It informs the person who clicks Promote; it
+# refuses nothing (D-024). The Retrain workflow starts this one on the version it trained.
+#
 # The image is the latest commit of main, whatever version is scored: the model (pipeline,
 # features, decision rule) comes from the registry and the test period and config from its own
 # run, while the image only brings the scoring code. One scoring code for every version keeps
@@ -82,6 +86,14 @@ jobs:
                  "$(field nfiles data/raw.dvc) files, $(field size data/raw.dvc) bytes. Run dvc status on VM1."
             exit 1
           fi
+          # The live flights of the last retraining (retrain.yml), for models tested on live dates
+          mkdir -p "$HOME/live-data"
+          version="dvc-${want%.dir}"
+          if [[ -f "$HOME/live-data/live.dvc" ]]; then
+            live=$(field md5 "$HOME/live-data/live.dvc")
+            version="$version+live-${live%.dir}"
+          fi
+          echo "DATA_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Check MLflow is reachable
         run: curl -fsS "$MLFLOW_TRACKING_URI/health" > /dev/null || { echo "MLflow not reachable at $MLFLOW_TRACKING_URI"; exit 1; }
@@ -98,7 +110,7 @@ jobs:
         run: |
           set -o pipefail
           docker run --rm --network host \
-            -v "$DATA_DIR":/app/data/raw:ro \
+            -v "$DATA_DIR":/app/data/raw:ro -v "$HOME/live-data":/app/data/live:ro \
             -e MLFLOW_TRACKING_URI \
             --entrypoint python \
             "$IMAGE" -m src.monitoring.reference --version "$VERSION" | tee reference.log
@@ -107,8 +119,8 @@ jobs:
         run: |
           set -o pipefail
           docker run --rm --network host \
-            -v "$DATA_DIR":/app/data/raw:ro \
-            -e MLFLOW_TRACKING_URI \
+            -v "$DATA_DIR":/app/data/raw:ro -v "$HOME/live-data":/app/data/live:ro \
+            -e MLFLOW_TRACKING_URI -e DATA_VERSION -e GITHUB_ACTOR \
             --entrypoint python \
             "$IMAGE" -m src.training.holdout --version "$VERSION" --challenger | tee holdout.log
           {
@@ -117,6 +129,8 @@ jobs:
             echo "- Result: \`$(tail -n 2 holdout.log | head -n 1)\`"
             echo "- Challenger: \`$(tail -n 1 holdout.log)\`"
             echo "- Drift reference: \`$(tail -n 1 reference.log)\`"
+            echo
+            grep '^|' holdout.log || echo "No champion to compare with."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove local image

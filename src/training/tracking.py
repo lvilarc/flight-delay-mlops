@@ -35,7 +35,7 @@ import subprocess
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,7 @@ from src.training.labels import CLASSES
 from src.training.paths import PROJECT_ROOT
 
 EXPERIMENT = "flight-delay"
+COMPARISON_EXPERIMENT = "flight-delay-holdout"  # one run per Holdout: challenger and champion on the same flights
 REGISTERED_MODEL = "flight-delay"
 CHALLENGER_ALIAS = "challenger"     # the version chosen and tested (holdout.py --challenger), D-006
 CHAMPION_ALIAS = "champion"         # what the API serves; only the challenger can become it (promote.py)
@@ -178,12 +179,13 @@ def log_params(
     split_strategy: str,
     n_folds: int,
     train_period: tuple[Any, Any],
-    val_period: tuple[Any, Any],
+    val_period: tuple[Any, Any] | None,
     test_period: tuple[Any, Any],
 ) -> None:
     """The chosen model and only its own hyperparameters, the seed, the features and the split's date ranges.
 
-    train_* is what the registered model was trained on; val_* spans every fold's validation days;
+    train_* is what the registered model was trained on; val_* spans every fold's validation days
+    (None for a retraining, which has no folds);
     test_* is held out for promotion. The blocks of models that were not trained are left out; the
     full config is attached by log_config.
     """
@@ -195,7 +197,7 @@ def log_params(
         "split_strategy": split_strategy,
         "n_folds": n_folds,
         "train_start": str(train_period[0]), "train_end": str(train_period[1]),
-        "val_start": str(val_period[0]), "val_end": str(val_period[1]),
+        **({"val_start": str(val_period[0]), "val_end": str(val_period[1])} if val_period else {}),
         "test_start": str(test_period[0]), "test_end": str(test_period[1]),
     })
 
@@ -216,6 +218,23 @@ def log_config(config: Mapping[str, Any]) -> None:
     can be passed back to train.py to rebuild the same model.
     """
     mlflow.log_dict(dict(config), "train.yaml")
+
+
+def log_retraining(champion: str, reason: str, live_flights: int, live_weight: float,
+                   live_version_file: str | None) -> None:
+    """What makes a run a retraining (D-024): the version it repeats, why it started, and its live data.
+
+    The live data is not in git: live.dvc, attached here, is what `dvc pull` needs to get it back.
+    """
+    mlflow.log_params({"live_flights": live_flights, "live_weight": live_weight})
+    mlflow.set_tags({"retrained_from": champion, "retrain_reason": reason})
+    if live_version_file:
+        mlflow.log_text(Path(live_version_file).read_text(), "live.dvc")
+
+
+def log_fit_seconds(seconds: float) -> None:
+    """How long the fit took, the only metric a retraining has before its test."""
+    mlflow.log_metric("final_fit_seconds", seconds)
 
 
 def log_metrics(metrics: Mapping[str, float]) -> None:
@@ -337,6 +356,39 @@ def download_version_files(version: str, names: Sequence[str], dst: str | Path) 
     run_id = version_run(version)
     return [Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=name, dst_path=str(dst)))
             for name in names]
+
+
+def log_comparison(report: Mapping[str, Any], table: str) -> None:
+    """Save one Holdout, the candidate and the champion on the same flights, as its own run.
+
+    In its own experiment, never in the champion's run: there it would replace the champion's own
+    test score, which the monitoring uses as the baseline. Scores only compare within one run, since
+    each retraining moves the test dates.
+    """
+    candidate, champion = report["candidate"], report["champion"]
+    mlflow.set_experiment(COMPARISON_EXPERIMENT)
+    name = f"v{candidate['version']}-vs-v{champion['version']}-{datetime.now():%Y%m%d-%H%M}"
+    with mlflow.start_run(run_name=name, tags={"data_version": report["data_version"], "author": _author(),
+                                               "git_commit": _git_commit()}):
+        mlflow.log_params({"candidate": candidate["version"], "champion": champion["version"],
+                           "test_start": report["period"]["start"], "test_end": report["period"]["end"],
+                           "flights": report["flights"]})
+        for metric, value in candidate["metrics"].items():
+            mlflow.log_metrics({f"candidate_{metric}": value, f"champion_{metric}": champion["metrics"][metric],
+                                f"diff_{metric}": value - champion["metrics"][metric]})
+        mlflow.log_dict(dict(report), "comparison.json")
+        mlflow.log_text(table, "comparison.md")
+
+
+def last_test_end(split_strategy: str) -> date | None:
+    """The last test day of the newest registered version with this split strategy, or None if there is none."""
+    _require_tracking_uri()
+    versions = MlflowClient().search_model_versions(f"name = '{REGISTERED_MODEL}'")
+    for version in sorted(versions, key=lambda v: int(v.version), reverse=True):
+        params = run_params(version.run_id) if version.run_id else {}
+        if params.get("split_strategy") == split_strategy:
+            return date.fromisoformat(params["test_end"])
+    return None
 
 
 def alias_version(alias: str) -> str | None:

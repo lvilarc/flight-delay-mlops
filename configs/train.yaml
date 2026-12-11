@@ -56,3 +56,11 @@ split:
   strategy: expanding              # main; blocked = comparison only; calendar = the first fixed holdout
   n_folds: 3                       # expanding and blocked only, at least 2
   test_ratio: 0.15                 # last share of the days, kept for promotion; calendar tests 2023 Jul-Dec
+
+# Continuous training (D-024), see src/training/retrain.py. A retraining copies everything above from
+# the champion's own run, so only the data changes; these values always come from this file.
+retrain:
+  margin: 0.03                     # start when live macro-F1 is this far below the champion's test score
+  live_weight: 5                   # a live flight counts as 5 flights of data/raw; a starting value, not tuned
+  test_dates: 5                    # the newest labelled flight dates, kept for the test
+  min_new_dates: 5                 # labelled dates since the last retraining's test, before another one

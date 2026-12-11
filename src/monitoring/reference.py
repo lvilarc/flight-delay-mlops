@@ -26,7 +26,7 @@ from typing import Any
 import pandas as pd
 
 from src.monitoring import drift
-from src.training import dataset, tracking
+from src.training import live, tracking
 
 CATEGORICAL = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST", "ORIGIN_STATE_ABR", "DEST_STATE_ABR"]
 
@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     period = (date.fromisoformat(params["train_start"]), date.fromisoformat(params["train_end"]))
 
     print(f"Loading the training flights of v{version}, {period[0]}..{period[1]}...", flush=True)
-    flights = dataset.load_period(period, list(drift.BINNING))
+    flights = live.load_days(period, list(drift.BINNING))
     reference = {
         "model_version": version,
         "run_id": run_id,
