@@ -1,20 +1,24 @@
 # Deploy a model to staging (VM2) or production (VM3) (VM1 runner, D-022, D-023).
 #
-#   target       host  model         starts after   on success                on failure
-#   staging      VM2   @challenger   Holdout        challenger marked staged  mark removed
-#   production   VM3   @champion     Promote        -                         @champion rolled back
+#   target       host  model         commit              starts after  on success                  on failure
+#   staging      VM2   @challenger   latest of main      Holdout       model and commit staged     model's mark removed
+#   production   VM3   @champion     last one staged     Promote       -                           @champion rolled back
 #
 # Staging tests the infrastructure, not the model (D-023): the same images, the same deploy.sh and
 # the same checks as production, run first on a VM nobody depends on. Promote refuses a challenger
 # without a passed staging deploy, so a model that does not load or answer, or an API image it does
 # not work with, is caught on VM2. Run by hand with break_model to see a rollback happen on VM2.
 #
+# Production never gets code that staging did not run: a passed staging deploy moves the registry tag
+# flight-train:staged to its commit, and production deploys that commit (the images and the files
+# of deploy/app/), even if main has moved on since. To ship a merge: staging first, then production.
+#
 # Neither VM can reach VM1's MLflow or registry, so everything starts here, where both are local,
 # and goes to the target over SSH:
 #
 #   1. export the alias from MLflow as a folder the API serves (src/training/export.py), and its
 #      two monitoring files (src/monitoring/bundle.py: test evaluation and drift reference);
-#   2. send the API and monitoring images of the latest main commit, only if the target lacks them;
+#   2. send the API and monitoring images of the commit, only if the target lacks them;
 #   3. upload the model, the monitoring files and deploy/app/ (compose file, deploy.sh, Prometheus
 #      and Grafana config) with the smoke test, the same files for both VMs;
 #   4. deploy.sh on the target swaps both folders, recreates the API and the monitoring job, checks
@@ -78,14 +82,27 @@ jobs:
             echo "::error::break_model is for staging only: never break production on purpose."
             exit 1
           fi
+          # Staging tries the latest commit; production ships the last one that passed there. The
+          # training image knows its commit (GIT_COMMIT, set by CI), so its tag is all we keep.
+          commit="$GITHUB_SHA"
+          if [[ "$target" == production ]]; then
+            staged="$REGISTRY/flight-train:staged"
+            docker pull -q "$staged" || { echo "::error::No commit has passed staging yet: run Deploy to staging first."; exit 1; }
+            commit=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$staged" | sed -n 's/^GIT_COMMIT=//p')
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$staged does not say its commit ('$commit')"; exit 1; }
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo "::warning::Deploying ${commit:0:7}, the last commit that passed staging, not the latest of main (${GITHUB_SHA:0:7})."
+            fi
+          fi
           {
             echo "TARGET=$target"
+            echo "COMMIT=$commit"
             echo "HOST=$host"
             echo "ALIAS=$alias"
             echo "BREAK_MODEL=${BREAK_MODEL:-false}"
-            echo "API_IMAGE=$REGISTRY/flight-api:$GITHUB_SHA"
-            echo "TRAIN_IMAGE=$REGISTRY/flight-train:$GITHUB_SHA"
-            echo "MONITOR_IMAGE=$REGISTRY/flight-monitor:$GITHUB_SHA"
+            echo "API_IMAGE=$REGISTRY/flight-api:$commit"
+            echo "TRAIN_IMAGE=$REGISTRY/flight-train:$commit"
+            echo "MONITOR_IMAGE=$REGISTRY/flight-monitor:$commit"
             echo "SSH=ssh -i $HOME/.ssh/deploy_vm3 -o BatchMode=yes -o ConnectTimeout=10"
           } >> "$GITHUB_ENV"
 
@@ -94,6 +111,7 @@ jobs:
       - name: Get the deploy files
         uses: actions/checkout@v4
         with:
+          ref: ${{ env.COMMIT }}                  # the files that belong to the images
           path: deploy-files
           sparse-checkout: |
             deploy/app
@@ -109,7 +127,7 @@ jobs:
         run: |
           for image in "$API_IMAGE" "$TRAIN_IMAGE" "$MONITOR_IMAGE"; do
             docker pull "$image" || {
-              echo "::error::$image is not in the registry: wait for CI on the latest main commit, then deploy again."
+              echo "::error::$image is not in the registry: wait for CI on main to finish, then deploy again."
               exit 1
             }
           done
@@ -180,6 +198,7 @@ jobs:
           {
             echo "### Deployed to $TARGET (${HOST#*@})"
             echo "- Model: \`flight-delay\` v$VERSION (@$ALIAS), with its monitoring files"
+            echo "- Commit: \`$COMMIT\`"
             echo "- Images: \`$API_IMAGE\`, \`$MONITOR_IMAGE\`"
             echo "- Result: \`$(tail -n 1 deploy.log)\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -197,6 +216,15 @@ jobs:
             --entrypoint python "$TRAIN_IMAGE" -m src.training.promote "${mark[@]}" | tee staged.log
           echo "- Staging: \`$(tail -n 1 staged.log)\`" >> "$GITHUB_STEP_SUMMARY"
 
+      # From now on production may ship this commit. One tag, so the three images and the files of
+      # deploy/app/ always come from the same commit.
+      - name: Mark the commit as staged
+        if: env.TARGET == 'staging' && env.BREAK_MODEL != 'true' && steps.deploy.outcome == 'success'
+        run: |
+          docker tag "$TRAIN_IMAGE" "$REGISTRY/flight-train:staged"
+          docker push "$REGISTRY/flight-train:staged"
+          echo "- Production can now deploy \`${COMMIT:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+
       # Only after Promote: a manual redeploy of the same champion must not move the alias
       - name: Roll back @champion
         if: failure() && env.TARGET == 'production' && steps.deploy.outcome == 'failure' && github.event_name == 'workflow_run'
@@ -210,5 +238,5 @@ jobs:
         if: always()
         run: |
           rm -rf export
-          docker rmi "$API_IMAGE" "$TRAIN_IMAGE" "$MONITOR_IMAGE" 2> /dev/null || true
+          docker rmi "$API_IMAGE" "$TRAIN_IMAGE" "$MONITOR_IMAGE" "$REGISTRY/flight-train:staged" 2> /dev/null || true
           docker image prune -f

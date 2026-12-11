@@ -1,7 +1,7 @@
 # The API, its monitoring job, Prometheus, node-exporter and Grafana, on VM3 (production, the leaderboard's) and
 # VM2 (staging), the same file on both (D-017, D-020, D-022, D-023). Deployed by
 # .github/workflows/deploy.yml, which runs deploy/app/deploy.sh on the target VM with the images of
-# the latest main commit:
+# one main commit (the latest on VM2, the last one that passed there on VM3):
 #
 #   API_IMAGE=<image> MONITOR_IMAGE=<image> \
 #     docker compose -p flight-api -f /opt/flight-delay-mlops/deploy/docker-compose.yml up -d
