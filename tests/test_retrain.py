@@ -15,7 +15,7 @@ from src.training import holdout, live, retrain, tracking, train
 from tests.test_train import assert_api_can_use, fake_env  # noqa: F401 - fake_env is a fixture
 
 OVERRIDES = ["model=lgbm", "models.lgbm.n_estimators=5", "models.lgbm.min_child_samples=2",
-             "decision.cost=[[0, 2, 4], [1, 0, 4], [1, 2, 0]]"]
+             "decision.cost=[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"]
 
 
 def live_flights(days, per_day=30):
@@ -57,7 +57,7 @@ def test_a_retraining_keeps_the_settings_and_changes_only_the_data(champion, tmp
     old, new = (mlflow.MlflowClient().get_run(tracking.version_run(str(v))) for v in (champion, version))
     for param in ("model", "features", "seed", "n_estimators", "decision_cost"):
         assert new.data.params[param] == old.data.params[param]
-    assert new.data.params["decision_cost"] == "[[0, 2, 4], [1, 0, 4], [1, 2, 0]]"      # not the config file's
+    assert new.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"      # not the config file's
 
     # 8 complete dates from 17 Feb: the last 5 are the test, the first 3 (30 flights each) are trained on
     assert (new.data.params["train_start"], new.data.params["train_end"]) == ("2022-01-01", "2024-02-19")

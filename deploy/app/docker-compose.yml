@@ -25,7 +25,7 @@ services:
       - /opt/flight-delay-mlops/model:/app/artifacts/model:ro
       - /opt/flight-delay-mlops/logs:/app/logs
 
-  # Monitoring job (Area D, D-015 to D-017): every 15 minutes it reads the API's live logs and the
+  # Monitoring job (D-015 to D-017): every 15 minutes it reads the API's live logs and the
   # served model's monitoring files, and serves the drift and performance numbers on /metrics.
   # Both folders are read-only: the job never changes what the API writes. The port is bound to
   # localhost only, for checks from the VM itself (curl localhost:9105/metrics); Prometheus will

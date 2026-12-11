@@ -21,7 +21,7 @@ The comparison with the champion is a run of its own, in the flight-delay-holdou
 
 The share of predicted classes shows a model that predicts almost one class, which the overall
 accuracy hides; the subgroup scores show a model that is better on average but worse for one
-carrier or airport. Once a version is champion, the monitoring (Area D) reads its report as the
+carrier or airport. Once a version is champion, the monitoring reads its report as the
 baseline that production is compared with (D-014 to D-016).
 
 The test period, features and decision rule come from the run itself (its test_start/test_end

@@ -193,7 +193,7 @@ def test_cross_validated_run_logs_folds_and_registers_a_working_model(fake_env, 
     assert {"macro_f1_std", "expected_cost_std", "log_loss"} <= set(run.data.metrics)
     rule = next((o.removeprefix("decision.rule=") for o in overrides if o.startswith("decision.rule=")), "min_cost")
     assert run.data.params["decision_rule"] == rule
-    assert run.data.params["decision_cost"] == "[[0, 1, 2], [3, 0, 1], [4, 1, 0]]"
+    assert run.data.params["decision_cost"] == "[[0, 2, 4], [1, 0, 4], [1, 2, 0]]"
 
     # The registered model trained on every development day, all before the test
     assert run.data.params["train_start"] == folds[0].data.params["train_start"] == "2022-01-01"
