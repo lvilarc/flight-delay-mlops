@@ -46,9 +46,9 @@ seed: 42                           # passed to every model as random_state
 decision:
   rule: min_cost                   # min_cost (Bayes decision); argmax = most probable class, for comparison
   cost:                            # rows = predicted, columns = true: on_time, moderate_delay, severe_delay
-    - [0, 1, 2]                    # predicted on_time:        a missed delay costs 1, a missed severe 2
-    - [3, 0, 1]                    # predicted moderate_delay: a false alarm costs 3
-    - [4, 1, 0]                    # predicted severe_delay:   a false alarm costs 4
+    - [0, 2, 4]                    # predicted on_time:        a missed delay costs 2, a missed severe 4
+    - [1, 0, 4]                    # predicted moderate_delay: a false alarm costs 1, a missed severe 4
+    - [1, 2, 0]                    # predicted severe_delay:   a false alarm costs 1
 
 # How the days are split (D-008, D-009), see src/training/splits.py. With expanding or blocked each
 # fold is a nested MLflow run, and the registered model is trained again on all development days.

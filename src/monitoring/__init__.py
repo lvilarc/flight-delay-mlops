@@ -1,1 +1,1 @@
-"""Monitoring: drift reference and checks (Area D)."""
+"""Monitoring: drift reference and checks."""

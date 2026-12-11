@@ -7,7 +7,6 @@
 # Performance), exactly as in data/raw/*.csv. Every CSV column is listed here once.
 # See docs/decisions.md: D-001 (download), D-002 (this file).
 #
-# STATUS: see docs/decisions.md D-002 (open to team discussion; changes recorded there).
 # RULE:   a feature must be known BEFORE the scheduled departure.
 #
 # The evaluation endpoint sends these same names (assignment, section 3B, example

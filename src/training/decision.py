@@ -2,8 +2,8 @@
 
 The rule is chosen by the `decision` block in configs/train.yaml:
 - min_cost: Bayes decision. Predict the class with the lowest expected cost, given the model's
-  probabilities and the cost matrix. With our matrix a false delay alert costs more than a missed
-  delay, so the model needs real evidence before it predicts a delay.
+  probabilities and the cost matrix. With our matrix a missed delay costs more than a false
+  alarm, so the model predicts a delay even when on_time is more probable.
 - argmax: the most probable class, as sklearn's predict does. Kept to compare with the runs
   before D-011. It is the same as min_cost with a 0-1 cost (1 for every mistake).
 
